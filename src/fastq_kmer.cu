@@ -1,7 +1,10 @@
 #include "../include/fastq_kmer.cuh"
 #include "../include/logger.hpp"
 #include "../include/progress_tracker.hpp"
-#include "../include/GzChunkReader.hpp"
+#include <memory>
+#include <stdexcept>
+#include <htslib/kseq.h>
+#include "../include/bgzf_file.hpp"
 
 using namespace std;
 
@@ -9,8 +12,7 @@ __device__ char toupper_device(char c) {
     return (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c;
 }
 
-// kseq.h
-KSEQ_INIT(gzFile, read_gzip_checked)
+KSEQ_INIT(BGZF*, bgzf_read_small)
 
 /**
  * @author zezhen du
@@ -81,19 +83,16 @@ void FastqKmerKernel::fastq_file_open_kernel(const string & fastqFileName) {
     vector<future<void> > futureVec;  // Save the result of multithreading
 
     // *************************************************** Open file *************************************************** //
-    gzFile gzfp = gzopen(fastqFileName.c_str(), "rb");
-    std::unique_ptr<gzFile_s, decltype(&gzclose)> input(gzfp, &gzclose);
-
-    // open file
-    if(!gzfp) {
+    // plain, gzip or BGZF; only BGZF blocks can be decompressed by several threads
+    BgzfFile input = open_bgzf(fastqFileName, "r", threads_);
+    if (!input) {
         error_stream()
                 << "'" << fastqFileName << "': No such file or directory." << endl;
         exit(1);
     }
 
-    kseq_t *ks;
-    ks = kseq_init(gzfp);
-    std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(ks, &kseq_destroy);
+    std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(kseq_init(input.get()), &kseq_destroy);
+    kseq_t* ks = reader.get();
 
     int read_status;
     while ((read_status = kseq_read(ks)) >= 0) {
@@ -195,7 +194,8 @@ void FastqKmerKernel::fastq_file_open_kernel(const string & fastqFileName) {
         mReadBase += ks->seq.l;
     }
 
-    if (read_status < -1) throw std::runtime_error("Invalid sequence or quality record in '" + fastqFileName + "'.");
+    if (read_status == -2) throw std::runtime_error("Invalid sequence or quality record in '" + fastqFileName + "'.");
+    if (read_status < -2) throw std::runtime_error("Cannot read '" + fastqFileName + "'.");
     reader.reset();
     input.reset();
 

@@ -1,11 +1,9 @@
-#ifndef CONSTRUCT_INDEX_HPP
-#define CONSTRUCT_INDEX_HPP
+#pragma once
 #include <fstream>
 #include <functional>
 #include <string>
 #include <iostream>
 #include <vector>
-#include "zlib.h"
 #include <map>
 #include <unordered_map>
 #include <cmath>
@@ -20,9 +18,6 @@
 #include "strip_split_join.hpp"
 #include "ThreadPool.hpp"
 #include "counting_bloom_filter.hpp"
-#include "GzChunkReader.hpp"
-
-#include "kseq.h"
 
 
 // If the macro is not defined, define it
@@ -490,5 +485,3 @@ namespace construct_index
         const unordered_map<uint64_t, kmerCovFreBitVec>& GraphKmerHashHapStrMap
     );
 }
-
-#endif

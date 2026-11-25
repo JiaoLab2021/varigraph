@@ -1,6 +1,5 @@
 // hash64.hpp
-#ifndef HASH64_HPP
-#define HASH64_HPP
+#pragma once
 
 inline uint64_t hash64(uint64_t key, uint64_t mask) {
 	key = (~key + (key << 21)) & mask; // key = (key << 21) - key - 1;
@@ -12,5 +11,3 @@ inline uint64_t hash64(uint64_t key, uint64_t mask) {
 	key = (key + (key << 31)) & mask;
 	return key;
 }
-
-#endif // HASH64_HPP

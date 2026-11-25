@@ -1,5 +1,4 @@
-#ifndef VARIGRAPH_CUH
-#define VARIGRAPH_CUH
+#pragma once
 
 #include "construct_index.cuh"
 #include "fastq_kmer.cuh"
@@ -55,5 +54,3 @@ public:
     **/
     void kmer_read_kernel(vector<string> fastqFileNameVec);
 };
-
-#endif

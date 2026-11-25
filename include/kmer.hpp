@@ -1,5 +1,4 @@
-#ifndef KMER_HPP
-#define KMER_HPP
+#pragma once
 
 #include <fstream>
 #include <string>
@@ -23,7 +22,7 @@ namespace kmerBit{
 	 * @param str            DNA sequence
 	 * @param k              k-mer size
 	 * @param bf             Bloom filter of reference genome
-	 * 
+	 *
 	 * @return 0
 	**/
 	int kmer_sketch_bf(const string& str, const uint32_t& k, BloomFilter* bf);
@@ -40,7 +39,7 @@ namespace kmerBit{
 	 * @param bf                        Frequency of kmers in the reference genome, Counting Bloom Filter
 	**/
 	void kmer_sketch_construct(string& str, uint32_t k, map<uint8_t, unordered_set<uint64_t> >& freKmerHashSetMap, BloomFilter* bf);
-	
+
 
 	/**
 	 * Find symmetric (k)-kmer on a DNA sequence (read)
@@ -48,13 +47,13 @@ namespace kmerBit{
 	 * @param str                       DNA sequence
 	 * @param k                         k-mer size
 	 * @param GraphKmerHashHapStrMap    Record the coverage and frequency of all k-mers in the graph: map<kmerHash, kmerCovFreBitVec>
-	 * 
+	 *
 	 * @return hashVec                  output kmer hash table - vector<kmerHash>
 	 *                                  a[i].x = kMer<<8 | kmerSpan
 	**/
 	vector<uint64_t> kmer_sketch_fastq(
-		const string& str, 
-		const uint32_t& k, 
+		const string& str,
+		const uint32_t& k,
 		const unordered_map<uint64_t, kmerCovFreBitVec>& GraphKmerHashHapStrMap
 	);
 
@@ -64,12 +63,12 @@ namespace kmerBit{
 	 *
 	 * @param str                       DNA sequence
 	 * @param k                         k-mer size
-	 * 
+	 *
 	 * @return hashSet                  output kmer hash table - set<kmerHash>
 	 *                                  a[i].x = kMer<<8 | kmerSpan
 	**/
 	unordered_set<uint64_t> kmer_sketch_genotype(
-		const string& str, 
+		const string& str,
 		const uint32_t& k
 	);
 
@@ -87,7 +86,5 @@ namespace kmerBit{
 	 * 						 kmerStrand
 	**/
 	tuple<uint64_t, uint32_t, int> hash_uncode(const uint64_t& hashNum);
-	
-}
 
-#endif // KMER_HPP
+}

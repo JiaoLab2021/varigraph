@@ -6,16 +6,19 @@
 #include <condition_variable>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <htslib/kseq.h>
+#include "../include/bgzf_file.hpp"
 #include "../include/logger.hpp"
 #include "../include/progress_tracker.hpp"
 
 using namespace std;
 
 
-KSEQ_INIT(gzFile, read_gzip_checked)
+KSEQ_INIT(BGZF*, bgzf_read_small)
 
 
 ConstructIndex::ConstructIndex(
@@ -88,50 +91,47 @@ void ConstructIndex::build_fasta_index()
 {
     stage_stream() << "Reading reference genome: " << refFileName_ << endl;
 
-    // open fasta file
-    gzFile gzfp = gzopen(refFileName_.c_str(), "rb");
-    std::unique_ptr<gzFile_s, decltype(&gzclose)> input(gzfp, &gzclose);
-
-    if(!gzfp) {
+    // open fasta file (plain, gzip or BGZF)
+    BgzfFile input = open_bgzf(refFileName_, "r", threads_);
+    if (!input) {
         error_stream()
             << "'" << refFileName_ << "': No such file or directory." << endl;
         exit(1);
     }
-    else {
-        kseq_t *ks;
-        ks = kseq_init(gzfp);
-        std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(ks, &kseq_destroy);
 
-        // Define local variables to avoid frequent application and release of memory inside the loop
-        string chromosome;
-        string sequence;
-        uint32_t sequenceLen;
+    std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(kseq_init(input.get()), &kseq_destroy);
+    kseq_t* ks = reader.get();
 
-        int read_status;
-        while ((read_status = kseq_read(ks)) >= 0) {
-            // ks->name.s  name
-            // ks->seq.s   sequence
-            chromosome = ks->name.s;
-            sequence = ks->seq.s;
-            sequenceLen = ks->seq.l;
+    // Define local variables to avoid frequent application and release of memory inside the loop
+    string chromosome;
+    string sequence;
+    uint32_t sequenceLen;
 
-            // record the length of sequence
-            mGenomeSize += ks->seq.l;
+    int read_status;
+    while ((read_status = kseq_read(ks)) >= 0) {
+        // ks->name.s  name
+        // ks->seq.s   sequence
+        chromosome = ks->name.s;
+        sequence = ks->seq.s;
+        sequenceLen = ks->seq.l;
 
-            // build fasta index
-            mFastaSeqMap.emplace(chromosome, sequence);
-            mFastaLenMap.emplace(chromosome, sequenceLen);
+        // record the length of sequence
+        mGenomeSize += ks->seq.l;
 
-            // Check if chromosome length is greater than UINT32_MAX
-            if (sequence.length() > UINT32_MAX) {
-                error_stream()
-                    << "'" << chromosome << "' length is greater than 4,294,967,295." << endl;
-                exit(1);
-            }
+        // build fasta index
+        mFastaSeqMap.emplace(chromosome, sequence);
+        mFastaLenMap.emplace(chromosome, sequenceLen);
+
+        // Check if chromosome length is greater than UINT32_MAX
+        if (sequence.length() > UINT32_MAX) {
+            error_stream()
+                << "'" << chromosome << "' length is greater than 4,294,967,295." << endl;
+            exit(1);
         }
-
-        if (read_status < -1) throw std::runtime_error("Invalid sequence record in '" + refFileName_ + "'.");
     }
+    if (read_status == -2) throw std::runtime_error("Invalid sequence record in '" + refFileName_ + "'.");
+    if (read_status < -2) throw std::runtime_error("Cannot read '" + refFileName_ + "'.");
+    reader.reset();
     input.reset();
 
     diagnostic_stream() << fixed << setprecision(2);
@@ -195,18 +195,25 @@ void ConstructIndex::construct()
     uint32_t tmpRefEnd = 0;
     string tmpChromosome;
 
-    // open file
-    GzChunkReader GzChunkReaderClass(vcfFileName_);
+    // open file (plain, gzip or BGZF)
+    BgzfFile input = open_bgzf(vcfFileName_, "r", threads_);
+    if (!input) {
+        error_stream() << "'" << vcfFileName_ << "': No such file or directory." << endl;
+        exit(1);
+    }
+    std::unique_ptr<kstream_t, decltype(&ks_destroy)> stream(ks_init(input.get()), &ks_destroy);
 
-    // read line
+    // read line (split at '\n' only, so a '\r' before it stays in the line)
+    kstring_t buffer = KS_INITIALIZE;
     string line;
-    while (GzChunkReaderClass.read_line(line)) {
+    int lineStatus;
+    while ((lineStatus = ks_getuntil(stream.get(), '\n', &buffer, nullptr)) >= 0) {
+        line.assign(buffer.s, buffer.l);
+
         // skip empty lines
         if (line.empty()) {
             continue;
         }
-
-        line = strip(line, '\n');  // remove trailing newline
 
         // First judge whether it is a comment line, if yes, skip
         if (line.find("##FORMAT") != string::npos) {
@@ -442,6 +449,10 @@ void ConstructIndex::construct()
             tmpChromosome = chromosome;
         }
     }
+    ks_free(&buffer);
+    if (lineStatus < -1) throw std::runtime_error("Cannot read '" + vcfFileName_ + "'.");
+    stream.reset();
+    input.reset();
 
     // second half of the last chromosome
     if (tmpRefEnd < mFastaSeqMap[tmpChromosome].length()) {  // Determine whether the last variant is at the end of the chromosome

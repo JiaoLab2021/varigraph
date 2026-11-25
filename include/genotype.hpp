@@ -1,5 +1,4 @@
-#ifndef GENOTYPE_HPP
-#define GENOTYPE_HPP
+#pragma once
 #include <map>
 #include <numeric>
 #include <iostream>
@@ -12,7 +11,6 @@
 #include <cmath>
 #include <set>
 
-#include "save.hpp"
 #include "get_time.hpp"
 #include "ThreadPool.hpp"
 #include "kmer.hpp"
@@ -444,6 +442,7 @@ namespace GENOTYPE
      * @param sampleName          sample name
      * @param outputFileName      Output file information
      * @param minSupportingGQ     minimum site quality (GQ) value for genotype
+     * @param threads             threads for BGZF compression
      *
      * @return 0
     **/
@@ -453,8 +452,7 @@ namespace GENOTYPE
         map<string, map<uint32_t, vector<string> > > & vcfInfoMap,
         const string& sampleName,
         const string & outputFileName,
-        const float& minSupportingGQ
+        const float& minSupportingGQ,
+        const uint32_t threads
     );
 }
-
-#endif

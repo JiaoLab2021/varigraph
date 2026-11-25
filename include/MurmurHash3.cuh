@@ -2,8 +2,7 @@
 // MurmurHash3 was written by Austin Appleby, and is placed in the public
 // domain. The author hereby disclaims copyright to this source code.
 
-#ifndef _MURMURHASH3_CUH
-#define _MURMURHASH3_CUH
+#pragma once
 
 //-----------------------------------------------------------------------------
 // Platform-specific functions and macros
@@ -30,5 +29,3 @@ typedef unsigned __int64 uint64_t;
 __global__ void MurmurHash3_x64_128_kernel(uint64_t * keys, uint32_t num_keys, int len, uint32_t seed, uint64_t * results);
 
 //-----------------------------------------------------------------------------
-
-#endif // _MURMURHASH3_H

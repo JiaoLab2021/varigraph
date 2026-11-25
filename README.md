@@ -12,7 +12,7 @@ Please note the following requirements before building and running the software:
 
 * `Linux` operating system
 * cmake version `3.12` or higher
-* C++ compiler that supports `C++17` or higher, and the `zlib` library installed (we recommend using GCC version `"7.3.0"` or newer) for building `varigraph`
+* C++ compiler that supports `C++17` or higher, a C compiler, `make`, and the `zlib` library installed (we recommend using GCC version `"7.3.0"` or newer) for building `varigraph` and its bundled `htslib`
 
 ## Installation
 
@@ -26,18 +26,9 @@ conda install -c duzezhen varigraph
 
 ### Building on Linux
 
-Use the following script to build the software:
-
-1. First, obtain the source code.
-
 ```shell
-git clone https://github.com/JiaoLab2021/varigraph.git
+git clone --recursive https://github.com/JiaoLab2021/varigraph.git
 cd varigraph
-```
-
-2. Next, compile the software.
-
-```shell
 cmake ./
 make -j 5
 ```

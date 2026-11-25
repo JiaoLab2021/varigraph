@@ -1,5 +1,4 @@
-#ifndef FASTQ_KMER_CUH
-#define FASTQ_KMER_CUH
+#pragma once
 
 #include "fastq_kmer.hpp"
 
@@ -66,6 +65,3 @@ namespace fastq_kmer_kernel {
         uint32_t endIndex
     );
 }
-
-
-#endif

@@ -1,5 +1,4 @@
-#ifndef KMER_CUH
-#define KMER_CUH
+#pragma once
 
 #include <map>
 #include <unordered_set>
@@ -27,5 +26,3 @@ __global__ void kmer_sketch_kernel(const char* str, int len, uint32_t k, uint64_
  * @param bf                        Frequency of kmers in the reference genome, Counting Bloom Filter
 **/
 void kmer_sketch_construct_kernel(string& str, uint32_t k, map<uint8_t, unordered_set<uint64_t> >& freKmerHashSetMap, BloomFilterKernel* bf);
-
-#endif // KMER_CUH

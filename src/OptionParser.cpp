@@ -57,7 +57,7 @@ void print_help(const char* executable, bool advanced = false) {
 }
 
 // Print command options using the configuration defaults.
-void print_command_help(const char* executable, Command command, bool advanced = false) {
+void print_command_help(const char* executable, Command command) {
     const AppConfig defaults;
     const auto& common = defaults.common;
     HelpPrinter help;
@@ -75,10 +75,8 @@ void print_command_help(const char* executable, Command command, bool advanced =
         help.blank();
         help.section("Indexing");
         help.line("-k, --kmer", "INT", "k-mer size, values below 5 use 5; maximum 28 [" + std::to_string(common.kmerLen) + "]");
-        if (advanced) {
-            help.line("--fast", "", "build faster with a possible reduction in genotyping accuracy");
-            help.line("--use-unique-kmers", "", "use only unique k-mers for indexing");
-        }
+        help.line("--fast", "", "build faster with a possible reduction in genotyping accuracy");
+        help.line("--use-unique-kmers", "", "use only unique k-mers for indexing");
     } else {
         diagnostic_stream() << "Usage: " << executable << " genotype --load-graph FILE -s FILE [options]\n\n"
                   << "Genotype samples from their reads using a saved graph index.\n\n";
@@ -91,16 +89,14 @@ void print_command_help(const char* executable, Command command, bool advanced =
         help.line("--sample-ploidy", "INT", "sample ploidy, 2-8 [" + std::to_string(common.samplePloidy) + "]");
         help.blank();
         help.section("Genotyping");
-        if (advanced) {
-            std::ostringstream granularity;
-            granularity << common.chrLenThread / 1e6;
-            std::ostringstream min_support;
-            min_support << common.minSupportingGQ;
-            help.line("-n, --number", "INT", "number of haplotypes used for genotyping [" + std::to_string(common.haploidNum) + "]");
-            help.line("--granularity", "FLOAT", "chromosome length processed per thread, in Mb [" + granularity.str() + "]");
-            help.line("-m, --mode", "STR", "transition probability: fre (haplotype frequency) or rec (recombination rate) [" + common.transitionProType + "]");
-            help.line("--min-support", "FLOAT", "minimum genotype quality (GQ) [" + min_support.str() + "]");
-        }
+        std::ostringstream granularity;
+        granularity << common.chrLenThread / 1e6;
+        std::ostringstream min_support;
+        min_support << common.minSupportingGQ;
+        help.line("-n, --number", "INT", "number of haplotypes used for genotyping [" + std::to_string(common.haploidNum) + "]");
+        help.line("--granularity", "FLOAT", "chromosome length processed per thread, in Mb [" + granularity.str() + "]");
+        help.line("-m, --mode", "STR", "transition probability: fre (haplotype frequency) or rec (recombination rate) [" + common.transitionProType + "]");
+        help.line("--min-support", "FLOAT", "minimum genotype quality (GQ) [" + min_support.str() + "]");
         help.line("--sv", "", "genotype structural variants only");
         help.line("--use-depth", "", "use sequencing depth as the depth of homozygous k-mers");
     }
@@ -115,9 +111,8 @@ void print_command_help(const char* executable, Command command, bool advanced =
     help.blank();
     help.section("General options");
     help.line("-t, --threads", "INT", "number of compute threads [" + std::to_string(common.threads) + "]");
-    if (advanced) help.line("-D, --debug", "", "enable debug output");
-    help.line("-h, --help", "", "show common help");
-    help.line("-H, --advanced", "", "show all help");
+    help.line("-D, --debug", "", "enable debug output");
+    help.line("-h, --help", "", "show this help");
     help.print(diagnostic_stream());
 }
 
@@ -235,10 +230,9 @@ ParseResult parse_command(int argc, char** argv) {
     long_options.push_back({"threads", required_argument, nullptr, 't'});
     long_options.push_back({"debug", no_argument, nullptr, 'D'});
     long_options.push_back({"help", no_argument, nullptr, 'h'});
-    long_options.push_back({"advanced", no_argument, nullptr, 'H'});
     long_options.push_back({nullptr, 0, nullptr, 0});
 
-    const char* short_options = result.command == Command::Construct ? "r:v:k:t:DhH" : "s:g:n:m:t:DhH";
+    const char* short_options = result.command == Command::Construct ? "r:v:k:t:Dh" : "s:g:n:m:t:Dh";
     auto& common = result.config.common;
     optind = 0;
     int option_code;
@@ -275,8 +269,7 @@ ParseResult parse_command(int argc, char** argv) {
             case 't': common.threads = std::max(std::stoi(optarg), 1); break;
             case 'D': common.debug = true; break;
             case 'h':
-            case 'H':
-                print_command_help(argv[0], result.command, option_code == 'H');
+                print_command_help(argv[0], result.command);
                 return result;
             case '?':
                 print_command_help(argv[0], result.command);

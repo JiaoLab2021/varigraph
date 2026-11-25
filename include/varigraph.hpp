@@ -1,8 +1,6 @@
-#ifndef VARIGRAPH_HPP
-#define VARIGRAPH_HPP
+#pragma once
 #include <iostream>
 #include <vector>
-#include "zlib.h"
 #include <iomanip>
 #include <tuple>
 #include <filesystem>
@@ -211,5 +209,3 @@ public:
     **/
     void genotype(string sampleName);
 };
-
-#endif

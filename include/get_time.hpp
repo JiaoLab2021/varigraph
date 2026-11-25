@@ -1,8 +1,5 @@
-#ifndef GET_TIME_HPP
-#define GET_TIME_HPP
+#pragma once
 #include <string>
 #include <time.h>
 
 std::string getTime();
-
-#endif

@@ -1,5 +1,4 @@
-#ifndef CONSTRUCT_INDEX_CUH
-#define CONSTRUCT_INDEX_CUH
+#pragma once
 
 #include "construct_index.hpp"
 #include "cuda_error_handling.hpp"
@@ -92,5 +91,3 @@ tuple<map<uint32_t, nodeSrt>::iterator, unordered_map<uint64_t, vector<int8_t> >
     const uint32_t& vcfPloidy,
     const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap
 );
-
-#endif

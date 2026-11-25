@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1-r3 (htslib input/output and CPU-independent genotyping) (2026-11-24)
+
+### Added
+
+- Build htslib from the `external/htslib` submodule as a static library (zlib only) and read FASTA, FASTQ, VCF and sample files through it; BGZF references, VCFs and reads are decompressed with `-t` threads.
+
+### Changed
+
+- Write `<sample>.varigraph.vcf.gz` in BGZF with `-t` compression threads; the writer does not change the decompressed content.
+- Drop the bundled `kseq.h`, the zlib line reader and the output wrapper, now covered by htslib.
+- Stop with an error on gzip input that htslib cannot read, such as a BGZF member followed by a plain gzip member or bytes after the last gzip member.
+
+### Fixed
+
+- Compute the exponentials, logarithms and integer powers of genotyping with long double `+`, `-`, `*` and `/` instead of glibc's x87-based `expl`, `logl`, `log10l` and `powl`, so GQ no longer differs between Intel and AMD CPUs; genotyping also takes about a quarter less CPU time.
+
 ## v1.1-r2 (overlapped index merging, parameter errors and logs) (2026-11-16)
 
 ### Added

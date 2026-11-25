@@ -5,11 +5,115 @@
 #include "../include/logger.hpp"
 #include "../include/progress_tracker.hpp"
 
+#include <cfloat>
+#include <stdexcept>
+#include "../include/bgzf_file.hpp"
+
 using namespace std;
 
 // global variable
 
 std::mutex genotypeLogMutex;
+
+
+// ------ CPU-independent long double math ------
+// On x86 glibc computes expl, logl, log10l and powl with x87 instructions whose last bits differ between Intel and AMD CPUs.
+// For the x87 80-bit format the functions below use only +, -, *, / and exact scaling instead; other long double formats keep libm, which is software there.
+
+#if LDBL_MANT_DIG == 64
+static const long double LN2_HI = 0x1.62e42fefa39ep-1L;  // ln(2) to 48 bits: k * LN2_HI is exact for |k| < 2^16
+static const long double LN2_LO = 1.688525005076197806790396e-15L;  // ln(2) - LN2_HI
+
+// exp(x) within about one ulp: x = k * ln(2) + r with |r| <= ln(2) / 2, then Taylor series of exp(r).
+static long double exp_ld(long double x) {
+    static const long double c[] = {  // 1 / i!
+        1.0L, 1.0L, 5.0e-1L, 1.666666666666666666666666667e-1L, 4.166666666666666666666666667e-2L,
+        8.333333333333333333333333333e-3L, 1.388888888888888888888888889e-3L, 1.984126984126984126984126984e-4L,
+        2.480158730158730158730158730e-5L, 2.755731922398589065255731922e-6L, 2.755731922398589065255731922e-7L,
+        2.505210838544171877505210839e-8L, 2.087675698786809897921009032e-9L, 1.605904383682161459939237717e-10L,
+        1.147074559772972471385169798e-11L, 7.647163731819816475901131986e-13L};
+    if (std::isnan(x)) return x;
+    if (x < -11400.0L) return 0.0L;
+    if (x > 11357.0L) return HUGE_VALL;
+    const long double shift = 0x1.8p63L;  // adding and subtracting it rounds to the nearest integer
+    const long double k = (x * 1.442695040888963407359924681L + shift) - shift;
+    const long double r = (x - k * LN2_HI) - k * LN2_LO;
+    long double p = c[15];
+    for (int i = 14; i >= 0; --i) p = p * r + c[i];
+    return std::scalbn(p, static_cast<int>(k));
+}
+
+// log(x) within about one ulp: x = 2^e * (1 + f) with sqrt(1/2) <= 1 + f < sqrt(2), then the atanh series (as in fdlibm).
+static long double log_ld(long double x) {
+    static const long double c[] = {  // 2 / (2i + 1), i = 1..13
+        6.666666666666666666666666667e-1L, 4.0e-1L, 2.857142857142857142857142857e-1L,
+        2.222222222222222222222222222e-1L, 1.818181818181818181818181818e-1L, 1.538461538461538461538461538e-1L,
+        1.333333333333333333333333333e-1L, 1.176470588235294117647058824e-1L, 1.052631578947368421052631579e-1L,
+        9.523809523809523809523809524e-2L, 8.695652173913043478260869565e-2L, 8.0e-2L, 7.407407407407407407407407407e-2L};
+    if (std::isnan(x)) return x;
+    if (x < 0.0L) return NAN;
+    if (x == 0.0L) return -HUGE_VALL;
+    if (std::isinf(x)) return x;
+    int e;
+    long double m = std::frexp(x, &e);  // m in [0.5, 1)
+    if (m < 0.7071067811865475244008443621L) {
+        m *= 2.0L;
+        --e;
+    }
+    const long double f = m - 1.0L, s = f / (2.0L + f), z = s * s, hfsq = 0.5L * f * f;
+    long double R = c[12];
+    for (int i = 11; i >= 0; --i) R = R * z + c[i];
+    R *= z;
+    return e * LN2_HI - ((hfsq - (s * (hfsq + R) + e * LN2_LO)) - f);
+}
+
+// Rounding error of the product p = a * b (Dekker; the 64-bit significand splits into two 32-bit halves).
+static long double mul_err(long double a, long double b, long double p) {
+    const long double split = 4294967297.0L;  // 2^32 + 1
+    const long double ta = split * a, ah = ta - (ta - a), al = a - ah;
+    const long double tb = split * b, bh = tb - (tb - b), bl = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+// x^n for finite x and moderate n (here 0 <= x < 2, |n| <= 255): glibc powl's multiplications for |n| <= 3, error-compensated powering above.
+static long double powi_ld(long double x, int n) {
+    if (n > -4 && n < 4) {
+        if (n < 0) {
+            x = 1.0L / x;
+            n = -n;
+        }
+        long double r = 1.0L;
+        for (; n; n >>= 1, x *= x) {
+            if (n & 1) r *= x;
+        }
+        return r;
+    }
+    const bool invert = n < 0;
+    unsigned int m = invert ? 0u - static_cast<unsigned int>(n) : static_cast<unsigned int>(n);
+    long double rh = 1.0L, rl = 0.0L, xh = x, xl = 0.0L;
+    for (;;) {
+        if (m & 1) {
+            const long double p = rh * xh, e = mul_err(rh, xh, p) + (rh * xl + rl * xh);
+            rh = p + e;
+            rl = e - (rh - p);
+        }
+        if ((m >>= 1) == 0) break;
+        const long double p = xh * xh, e = mul_err(xh, xh, p) + 2.0L * xh * xl;
+        xh = p + e;
+        xl = e - (xh - p);
+    }
+    if (!invert) return rh + rl;
+    const long double q = 1.0L / rh, t = q * rh;  // 1 / (rh + rl) = q + q * (1 - q * (rh + rl)); 1 - t is exact
+    return q + q * (((1.0L - t) - mul_err(q, rh, t)) - q * rl);
+}
+
+static long double log10_ld(long double x) { return log_ld(x) * 0.4342944819032518276511289189L; }  // log(x) / ln(10)
+#else
+static long double exp_ld(long double x) { return std::exp(x); }
+static long double log_ld(long double x) { return std::log(x); }
+static long double log10_ld(long double x) { return std::log10(x); }
+static long double powi_ld(long double x, int n) { return std::pow(x, n); }
+#endif
 
 
 /**
@@ -124,7 +228,7 @@ int GENOTYPE::genotype(
 
     // save
     string outputFileName = sampleName + ".varigraph.vcf.gz";
-    GENOTYPE::save(GraphMap, vcfHead, vcfInfoMap, sampleName, outputFileName, minSupportingGQ);
+    GENOTYPE::save(GraphMap, vcfHead, vcfInfoMap, sampleName, outputFileName, minSupportingGQ, threads);
 
     return 0;
 }
@@ -910,8 +1014,8 @@ pair<long double, long double> GENOTYPE::transition_probabilities(const uint32_t
     uint16_t populationSize = hapMap.size();  // population size
     double recombRate = 1.26;  // recombination rate
     long double distance = nodeDistence * 0.000004L * ((long double) recombRate) * effectivePopulationSize;  // d
-    long double recombProb = (1.0L - exp(-distance / (long double) populationSize) )* (1.0L / (long double) populationSize);
-    long double noRecombProb = exp(-distance / (long double) populationSize) + recombProb;
+    long double recombProb = (1.0L - exp_ld(-distance / (long double) populationSize) )* (1.0L / (long double) populationSize);
+    long double noRecombProb = exp_ld(-distance / (long double) populationSize) + recombProb;
     return make_pair(recombProb, noRecombProb);  // Returns the probabilities of recombination and nonrecombination
 }
 
@@ -982,8 +1086,8 @@ long double GENOTYPE::poisson(
     long double sum = 0.0L;
     int v = (int) value;
     for (size_t i = 1; i <= value; ++i) sum += log(i);
-    long double log_val = -mean + v * log(mean) - sum;
-    return exp(log_val);
+    long double log_val = -mean + v * log_ld(mean) - sum;
+    return exp_ld(log_val);
 }
 
 /**
@@ -1054,7 +1158,7 @@ long double GENOTYPE::geometric(long double p, uint8_t value) {
 long double GENOTYPE::prior(long double p) {
     long double mean = 0.5; // The mean of the normal distribution
     long double variance = 0.05; // Variance of the normal distribution
-    long double prior_prob = (1 / (std::sqrt(2 * M_PI * variance))) * std::exp(-std::pow(p - mean, 2) / (2 * variance));
+    long double prior_prob = (1 / (std::sqrt(2 * M_PI * variance))) * exp_ld(-std::pow(p - mean, 2) / (2 * variance));
     return prior_prob;
 }
 
@@ -1063,7 +1167,7 @@ long double GENOTYPE::likelihood(long double p, uint8_t value) {
     // Use the binomial distribution as the likelihood function
     long double q = 1.0 - p; // The probability of reading as sequencing error
     // long double likelihood = (std::pow(q, value/4)) * (std::pow(p, (1 - value)));  // 2023/09/14 -> better for plant's genomes
-    long double likelihood = (std::pow(q, value)) * (std::pow(p, (1 - value)));  // 2023/09/14 -> better for plant's and animal's genomes
+    long double likelihood = (powi_ld(q, value)) * (powi_ld(p, (1 - value)));  // 2023/09/14 -> better for plant's and animal's genomes
     return likelihood;
 }
 
@@ -1171,7 +1275,7 @@ void GENOTYPE::forward(
                     int32_t recombNum = hapNum - noRecombNum;  // Number of recomb
 
                     // score
-                    result += HMMScoreTmp.a * pow(noRecombProb, noRecombNum)  * pow(recombProb, recombNum) * observableScore;
+                    result += HMMScoreTmp.a * powi_ld(noRecombProb, noRecombNum)  * powi_ld(recombProb, recombNum) * observableScore;
                 }
             }
         }
@@ -1269,7 +1373,7 @@ void GENOTYPE::backward(
                     int32_t recombNum = hapNum - noRecombNum;  // Number of recomb
 
                     // score
-                    result += HMMScoreTmp.b * pow(noRecombProb, noRecombNum) * pow(recombProb, recombNum) * observableScore;
+                    result += HMMScoreTmp.b * powi_ld(noRecombProb, noRecombNum) * powi_ld(recombProb, recombNum) * observableScore;
                 }
             }
         }
@@ -1494,7 +1598,7 @@ uint8_t GENOTYPE::get_UK(
  * @return Phred Scaled
 **/
 double GENOTYPE::cal_phred_scaled(long double value) {
-    return (value >= 1.0) ? 99 : (-10 * log10(1.0 - value));
+    return (value >= 1.0) ? 99 : (-10 * log10_ld(1.0 - value));
 }
 
 
@@ -1510,6 +1614,7 @@ double GENOTYPE::cal_phred_scaled(long double value) {
  * @param sampleName          sample name
  * @param outputFileName      output file information
  * @param minSupportingGQ     minimum site quality (GQ) value for genotype
+ * @param threads             threads for BGZF compression
  *
  * @return 0
 **/
@@ -1519,20 +1624,31 @@ int GENOTYPE::save(
     map<string, map<uint32_t, vector<string> > > & vcfInfoMap,
     const string& sampleName,
     const string & outputFileName,
-    const float& minSupportingGQ
+    const float& minSupportingGQ,
+    const uint32_t threads
 ) {
     stage_stream() << "Writing genotyped variants: " << outputFileName << '\n';
 
     std::stringstream oss;
     static const uint64_t CACHE_SIZE = 1024 * 1024 * 10;  // Cache size is 10mb
-    oss.str().reserve(CACHE_SIZE);
     // Format the output string with two decimal places
     oss << std::fixed << std::setprecision(1);
 
     // save the VCF file comment lines
     oss << vcfHead + "\t" + sampleName + "\n";
 
-    SAVE SAVEClass(outputFileName);
+    // BGZF output (readable by gzip); blocks are compressed by `threads` threads
+    BgzfFile output = open_bgzf(outputFileName, "w", threads);
+    if (!output) throw runtime_error("Cannot open output '" + outputFileName + "'.");
+    auto write_buffer = [&]() {
+        const string outTxt = oss.str();
+        if (bgzf_write(output.get(), outTxt.data(), outTxt.size()) != static_cast<ssize_t>(outTxt.size())) {
+            throw runtime_error("Cannot write gzip output '" + outputFileName + "'.");
+        }
+        // empty oss
+        oss.str("");
+        oss.clear();
+    };
 
     for (const auto& [chromosome, startVcfInfoMap] : vcfInfoMap) {
         // Check if the chromosome is in the posterior probability table
@@ -1611,25 +1727,13 @@ int GENOTYPE::save(
             }
 
             // Check the buffer size, if it exceeds the maximum, write the buffer content to the file and empty the buffer
-            if (oss.tellp() > CACHE_SIZE) {
-                string outTxt = oss.str();
-                SAVEClass.save(outTxt);
-                // empty oss
-                oss.str("");
-                oss.clear();
-            }
+            if (oss.tellp() > CACHE_SIZE) write_buffer();
         }
     }
 
-    if (oss.tellp() > 0) {
-        string outTxt = oss.str();
-        SAVEClass.save(outTxt);
-        // empty oss
-        oss.str("");
-        oss.clear();
-    }
+    if (oss.tellp() > 0) write_buffer();
 
-    SAVEClass.close();
+    if (bgzf_close(output.release()) < 0) throw runtime_error("Cannot finish gzip output '" + outputFileName + "'.");
     log_stream() << "  - Output: " << outputFileName << '\n';
 
     return 0;

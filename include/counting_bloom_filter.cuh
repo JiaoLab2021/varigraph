@@ -1,5 +1,4 @@
-#ifndef COUNTING_BLOOM_FILTER_CUH
-#define COUNTING_BLOOM_FILTER_CUH
+#pragma once
 
 #include "counting_bloom_filter.hpp"
 #include "logger.hpp"
@@ -84,5 +83,3 @@ private:
     // Counting Bloom Filter
     uint8_t* _filterD = nullptr;
 };
-
-#endif

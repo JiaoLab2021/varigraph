@@ -3,6 +3,14 @@
 #include "../include/varigraph.hpp"
 #include "../include/logger.hpp"
 
+#include <memory>
+#include <stdexcept>
+#include <htslib/kseq.h>
+#include "../include/bgzf_file.hpp"
+
+
+KSTREAM_INIT(BGZF*, bgzf_read_small, 16384)
+
 
 /**
  * @author zezhen du
@@ -103,16 +111,23 @@ void Varigraph::load() {
 */
 void Varigraph::parse_sample_config() {
     stage_stream() << "Reading sample configuration: " << samplesConfigFileName_ << '\n';
-    // open file
-    GzChunkReader GzChunkReaderClass(samplesConfigFileName_);
+    // open file (plain, gzip or BGZF)
+    BgzfFile input = open_bgzf(samplesConfigFileName_, "r", 1);
+    if (!input) {
+        error_stream() << "'" << samplesConfigFileName_ << "': No such file or directory." << endl;
+        exit(1);
+    }
+    std::unique_ptr<kstream_t, decltype(&ks_destroy)> stream(ks_init(input.get()), &ks_destroy);
 
-    // read line
+    // read line (split at '\n' only, so a '\r' before it stays in the line)
+    kstring_t buffer = KS_INITIALIZE;
     string line;
-    while (GzChunkReaderClass.read_line(line)) {
+    int lineStatus;
+    while ((lineStatus = ks_getuntil(stream.get(), '\n', &buffer, nullptr)) >= 0) {
+        line.assign(buffer.s, buffer.l);
+
         // skip empty lines
         if (line.empty()) continue;
-
-        line = strip(line, '\n');  // remove trailing newline
 
         // split
         std::istringstream iss(line);
@@ -139,6 +154,8 @@ void Varigraph::parse_sample_config() {
         }
         sampleConfigTupleVec_.push_back({sampleName, fastqsVec});
     }
+    ks_free(&buffer);
+    if (lineStatus < -1) throw std::runtime_error("Cannot read '" + samplesConfigFileName_ + "'.");
 
     // Log
     log_stream() << "  - Samples: " << sampleConfigTupleVec_.size() << '\n';

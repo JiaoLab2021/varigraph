@@ -1,5 +1,4 @@
-#ifndef CUDA_ERROR_HANDLING_H
-#define CUDA_ERROR_HANDLING_H
+#pragma once
 
 #include <iostream>
 #include <cuda_runtime.h>
@@ -14,5 +13,3 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=t
         if (abort) exit(code);
    }
 }
-
-#endif // CUDA_ERROR_HANDLING_H

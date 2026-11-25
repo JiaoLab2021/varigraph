@@ -2,17 +2,19 @@
 
 #include "../include/fastq_kmer.hpp"
 #include "../include/logger.hpp"
-#include "../include/GzChunkReader.hpp"
 #include "../include/progress_tracker.hpp"
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <htslib/kseq.h>
+#include "../include/bgzf_file.hpp"
 
 using namespace std;
 
 
-// kseq.h
-KSEQ_INIT(gzFile, read_gzip_checked)
+KSEQ_INIT(BGZF*, bgzf_read_small)
 
 
 /**
@@ -71,9 +73,9 @@ void FastqKmer::build_fastq_index() {
 void FastqKmer::fastq_file_open(const string& fastqFileName) {
     stage_stream() << "Collecting read k-mers on CPU: " << fastqFileName << '\n';
 
-    gzFile gzfp = gzopen(fastqFileName.c_str(), "rb");
-    std::unique_ptr<gzFile_s, decltype(&gzclose)> input(gzfp, &gzclose);
-    if (!gzfp) {
+    // plain, gzip or BGZF; only BGZF blocks can be decompressed by several threads
+    BgzfFile input = open_bgzf(fastqFileName, "r", threads_);
+    if (!input) {
         error_stream() << "'" << fastqFileName << "': No such file or directory.\n";
         exit(1);
     }
@@ -109,8 +111,8 @@ void FastqKmer::fastq_file_open(const string& fastqFileName) {
         }
     };
 
-    kseq_t* ks = kseq_init(gzfp);
-    std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(ks, &kseq_destroy);
+    std::unique_ptr<kseq_t, decltype(&kseq_destroy)> reader(kseq_init(input.get()), &kseq_destroy);
+    kseq_t* ks = reader.get();
     int read_status;
     while ((read_status = kseq_read(ks)) >= 0) {
         string sequence = ks->seq.s;
@@ -119,7 +121,8 @@ void FastqKmer::fastq_file_open(const string& fastqFileName) {
         sequences.push_back(std::move(sequence));
         if (sequences.size() >= batch_size) submit_batch();
     }
-    if (read_status < -1) throw std::runtime_error("Invalid sequence or quality record in '" + fastqFileName + "'.");
+    if (read_status == -2) throw std::runtime_error("Invalid sequence or quality record in '" + fastqFileName + "'.");
+    if (read_status < -2) throw std::runtime_error("Cannot read '" + fastqFileName + "'.");
     reader.reset();
     input.reset();
 
