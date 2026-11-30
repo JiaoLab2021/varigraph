@@ -215,11 +215,11 @@ void ConstructIndex::construct()
             continue;
         }
 
-        // First judge whether it is a comment line, if yes, skip
-        if (line.find("##FORMAT") != string::npos) {
+        // Header lines start with '#'; a '#' inside a record (e.g. in ID or INFO) is data
+        if (line.rfind("##FORMAT", 0) == 0) {
             continue;
         }
-        if (line.find("#") != string::npos && line.find("#CHROM") == string::npos) {
+        if (line[0] == '#' && line.rfind("#CHROM", 0) != 0) {
             mVcfHead += line + "\n";  // Store VCF file comment line
             continue;
         }
@@ -236,7 +236,7 @@ void ConstructIndex::construct()
         }
 
         // store haplotype information
-        if (line.find("#CHROM") != string::npos) {
+        if (line.rfind("#CHROM", 0) == 0) {
             mVcfHead += "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
             mVcfHead += "##FORMAT=<ID=GQ,Number=1,Type=Float,Description=\"Genotype quality (phred-scaled 1 - max(GPP))\">\n";
             mVcfHead += "##FORMAT=<ID=GPP,Number=1,Type=String,Description=\"Genotype posterior probabilities\">\n";

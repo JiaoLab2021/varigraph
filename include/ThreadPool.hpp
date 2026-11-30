@@ -10,6 +10,7 @@
 #include <mutex>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -20,14 +21,14 @@ public:
     explicit ThreadPool(std::size_t threads, std::size_t capacity = 0)
         : thread_count_(std::max<std::size_t>(threads, 1)),
           capacity_(capacity ? capacity : 2 * thread_count_) {
-        workers_.reserve(thread_count_);
         try {
+            workers_.reserve(thread_count_);
             for (std::size_t i = 0; i < thread_count_; ++i) {
                 workers_.emplace_back([this] { work(); });
             }
-        } catch (...) {
+        } catch (const std::exception& error) {
             stop();
-            throw;
+            throw std::runtime_error("Cannot start " + std::to_string(thread_count_) + " threads: " + error.what() + ".");
         }
     }
 

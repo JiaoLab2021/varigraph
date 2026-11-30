@@ -24,17 +24,14 @@ jobs:
         apt-get install -y tzdata
         dpkg-reconfigure --frontend noninteractive tzdata
 
-    - name: Install Git 2.18+
+    - name: Install Git
       run: |
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update
-        apt-get install -y software-properties-common
-        add-apt-repository ppa:git-core/ppa -y
         apt-get update
         apt-get install -y git
         git --version
 
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
       with:
         submodules: 'recursive'
 

@@ -1637,7 +1637,7 @@ int GENOTYPE::save(
     // save the VCF file comment lines
     oss << vcfHead + "\t" + sampleName + "\n";
 
-    // BGZF output (readable by gzip); blocks are compressed by `threads` threads
+    // BGZF output (readable by gzip); blocks are compressed by up to max_bgzf_threads threads
     BgzfFile output = open_bgzf(outputFileName, "w", threads);
     if (!output) throw runtime_error("Cannot open output '" + outputFileName + "'.");
     auto write_buffer = [&]() {

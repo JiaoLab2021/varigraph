@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1-r4 (BGZF thread cap and documentation) (2026-11-29)
+
+### Added
+
+- User documentation for Read the Docs in `docs/` (Markdown, also readable on GitHub: installation, quick start, input and output, parameters, FAQ and changelog), linked from the README.
+
+### Changed
+
+- Decompress BGZF inputs and compress `<sample>.varigraph.vcf.gz` with `min(-t, 32)` threads instead of `-t`; more threads did not make reading faster in tests, and the written bytes do not depend on the thread count.
+- Stop with `Cannot start N threads: <reason>.` when the system cannot start the `-t` compute threads, instead of the bare system message.
+
+### Fixed
+
+- Treat only VCF lines that start with `#` as header lines; records with `#` elsewhere, such as in ID or INFO, were skipped or read as header lines.
+- Correct the GCC version in the README recommendation and the conda recipe from 7.3.0 to 8.1.0, as the code uses `<filesystem>`.
+
 ## v1.1-r3 (htslib input/output and CPU-independent genotyping) (2026-11-24)
 
 ### Added

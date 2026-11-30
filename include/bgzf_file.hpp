@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -10,6 +11,8 @@
 #include <htslib/hfile.h>
 
 using BgzfFile = std::unique_ptr<BGZF, decltype(&bgzf_close)>;
+
+inline constexpr uint32_t max_bgzf_threads = 32;
 
 inline BgzfFile open_bgzf(const std::string& path, const char* mode, const uint32_t threads) {
     const int fd = mode[0] == 'w' ? open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666) : open(path.c_str(), O_RDONLY);
@@ -24,6 +27,7 @@ inline BgzfFile open_bgzf(const std::string& path, const char* mode, const uint3
         hclose_abruptly(hfile);
         return file;
     }
-    if (threads > 1 && bgzf_mt(file.get(), threads, 256) < 0) throw std::runtime_error("Cannot start BGZF threads for '" + path + "'.");
+    const uint32_t bgzf_threads = std::min(threads, max_bgzf_threads);
+    if (bgzf_threads > 1 && bgzf_mt(file.get(), bgzf_threads, 256) < 0) throw std::runtime_error("Cannot start BGZF threads for '" + path + "'.");
     return file;
 }
