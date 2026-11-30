@@ -1,5 +1,4 @@
-#ifndef STRIP_SPLIT_JOIN_HPP
-#define STRIP_SPLIT_JOIN_HPP
+#pragma once
 #include <string>
 #include <vector>
 
@@ -36,5 +35,3 @@ string join(vector<T>& val, string delim);
 **/
 template<typename T>
 string join(const vector<T>& val, string delim);
-
-#endif

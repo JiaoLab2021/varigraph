@@ -1,19 +1,23 @@
 package:
   name: varigraph
-  version: 1.0.8
+  version: 1.1_r4
 
 source:
   path: .
 
+build:
+  include_recipe: False
+
 requirements:
   build:
     - cmake >=3.12
-    - gcc >=7.3.0
+    - gcc >=8.1.0
+    - make
     - zlib
 
   run:
     - cmake >=3.12
-    - gcc >=7.3.0
+    - gcc >=8.1.0
     - zlib
 
 channels:

@@ -2,13 +2,118 @@
 
 #include "../include/genotype.hpp"
 #include "../include/construct_index.hpp"
+#include "../include/logger.hpp"
+#include "../include/progress_tracker.hpp"
+
+#include <cfloat>
+#include <stdexcept>
+#include "../include/bgzf_file.hpp"
 
 using namespace std;
 
 // global variable
-bool debugGenotype = false;
 
-std::mutex mtxG;
+std::mutex genotypeLogMutex;
+
+
+// ------ CPU-independent long double math ------
+// On x86 glibc computes expl, logl, log10l and powl with x87 instructions whose last bits differ between Intel and AMD CPUs.
+// For the x87 80-bit format the functions below use only +, -, *, / and exact scaling instead; other long double formats keep libm, which is software there.
+
+#if LDBL_MANT_DIG == 64
+static const long double LN2_HI = 0x1.62e42fefa39ep-1L;  // ln(2) to 48 bits: k * LN2_HI is exact for |k| < 2^16
+static const long double LN2_LO = 1.688525005076197806790396e-15L;  // ln(2) - LN2_HI
+
+// exp(x) within about one ulp: x = k * ln(2) + r with |r| <= ln(2) / 2, then Taylor series of exp(r).
+static long double exp_ld(long double x) {
+    static const long double c[] = {  // 1 / i!
+        1.0L, 1.0L, 5.0e-1L, 1.666666666666666666666666667e-1L, 4.166666666666666666666666667e-2L,
+        8.333333333333333333333333333e-3L, 1.388888888888888888888888889e-3L, 1.984126984126984126984126984e-4L,
+        2.480158730158730158730158730e-5L, 2.755731922398589065255731922e-6L, 2.755731922398589065255731922e-7L,
+        2.505210838544171877505210839e-8L, 2.087675698786809897921009032e-9L, 1.605904383682161459939237717e-10L,
+        1.147074559772972471385169798e-11L, 7.647163731819816475901131986e-13L};
+    if (std::isnan(x)) return x;
+    if (x < -11400.0L) return 0.0L;
+    if (x > 11357.0L) return HUGE_VALL;
+    const long double shift = 0x1.8p63L;  // adding and subtracting it rounds to the nearest integer
+    const long double k = (x * 1.442695040888963407359924681L + shift) - shift;
+    const long double r = (x - k * LN2_HI) - k * LN2_LO;
+    long double p = c[15];
+    for (int i = 14; i >= 0; --i) p = p * r + c[i];
+    return std::scalbn(p, static_cast<int>(k));
+}
+
+// log(x) within about one ulp: x = 2^e * (1 + f) with sqrt(1/2) <= 1 + f < sqrt(2), then the atanh series (as in fdlibm).
+static long double log_ld(long double x) {
+    static const long double c[] = {  // 2 / (2i + 1), i = 1..13
+        6.666666666666666666666666667e-1L, 4.0e-1L, 2.857142857142857142857142857e-1L,
+        2.222222222222222222222222222e-1L, 1.818181818181818181818181818e-1L, 1.538461538461538461538461538e-1L,
+        1.333333333333333333333333333e-1L, 1.176470588235294117647058824e-1L, 1.052631578947368421052631579e-1L,
+        9.523809523809523809523809524e-2L, 8.695652173913043478260869565e-2L, 8.0e-2L, 7.407407407407407407407407407e-2L};
+    if (std::isnan(x)) return x;
+    if (x < 0.0L) return NAN;
+    if (x == 0.0L) return -HUGE_VALL;
+    if (std::isinf(x)) return x;
+    int e;
+    long double m = std::frexp(x, &e);  // m in [0.5, 1)
+    if (m < 0.7071067811865475244008443621L) {
+        m *= 2.0L;
+        --e;
+    }
+    const long double f = m - 1.0L, s = f / (2.0L + f), z = s * s, hfsq = 0.5L * f * f;
+    long double R = c[12];
+    for (int i = 11; i >= 0; --i) R = R * z + c[i];
+    R *= z;
+    return e * LN2_HI - ((hfsq - (s * (hfsq + R) + e * LN2_LO)) - f);
+}
+
+// Rounding error of the product p = a * b (Dekker; the 64-bit significand splits into two 32-bit halves).
+static long double mul_err(long double a, long double b, long double p) {
+    const long double split = 4294967297.0L;  // 2^32 + 1
+    const long double ta = split * a, ah = ta - (ta - a), al = a - ah;
+    const long double tb = split * b, bh = tb - (tb - b), bl = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+// x^n for finite x and moderate n (here 0 <= x < 2, |n| <= 255): glibc powl's multiplications for |n| <= 3, error-compensated powering above.
+static long double powi_ld(long double x, int n) {
+    if (n > -4 && n < 4) {
+        if (n < 0) {
+            x = 1.0L / x;
+            n = -n;
+        }
+        long double r = 1.0L;
+        for (; n; n >>= 1, x *= x) {
+            if (n & 1) r *= x;
+        }
+        return r;
+    }
+    const bool invert = n < 0;
+    unsigned int m = invert ? 0u - static_cast<unsigned int>(n) : static_cast<unsigned int>(n);
+    long double rh = 1.0L, rl = 0.0L, xh = x, xl = 0.0L;
+    for (;;) {
+        if (m & 1) {
+            const long double p = rh * xh, e = mul_err(rh, xh, p) + (rh * xl + rl * xh);
+            rh = p + e;
+            rl = e - (rh - p);
+        }
+        if ((m >>= 1) == 0) break;
+        const long double p = xh * xh, e = mul_err(xh, xh, p) + 2.0L * xh * xl;
+        xh = p + e;
+        xl = e - (xh - p);
+    }
+    if (!invert) return rh + rl;
+    const long double q = 1.0L / rh, t = q * rh;  // 1 / (rh + rl) = q + q * (1 - q * (rh + rl)); 1 - t is exact
+    return q + q * (((1.0L - t) - mul_err(q, rh, t)) - q * rl);
+}
+
+static long double log10_ld(long double x) { return log_ld(x) * 0.4342944819032518276511289189L; }  // log(x) / ln(10)
+#else
+static long double exp_ld(long double x) { return std::exp(x); }
+static long double log_ld(long double x) { return std::log(x); }
+static long double log10_ld(long double x) { return std::log10(x); }
+static long double powi_ld(long double x, int n) { return std::pow(x, n); }
+#endif
 
 
 /**
@@ -16,7 +121,7 @@ std::mutex mtxG;
  * @date 2023/12/04
  * @version v1.0.1
  * @brief genotype
- * 
+ *
  * @param mFastaLenMap           chromosome length
  * @param GraphMap               output of construct_index: map<string, map<uint32_t, nodeSrt>>
  * @param hapMap                 Contains all haplotypes
@@ -35,52 +140,46 @@ std::mutex mtxG;
  * @param threads
  * @param debug
  * @param minSupportingGQ        minimum site quality (GQ) value for genotype
- * 
+ *
  * @return 0
 **/
 int GENOTYPE::genotype(
-    const unordered_map<string, uint32_t> & mFastaLenMap, 
-    map<string, map<uint32_t, nodeSrt> > & GraphMap, 
-    const map<uint16_t, string> & hapMap, 
-    const string& vcfHead, 
-    map<string, map<uint32_t, vector<string> > > & vcfInfoMap, 
-    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap, 
-    const string& sampleType, 
-    const uint32_t& samplePloidy, 
-    const float& hapKmerCoverage, 
-    const string& sampleName, 
-    const uint32_t kmerLen, 
-    uint32_t haploidNum, 
-    uint32_t chrLenThread, 
-    const string& transitionProType, 
-    const bool& svGenotypeBool, 
-    uint32_t threads, 
-    const bool & debug, 
+    const unordered_map<string, uint32_t> & mFastaLenMap,
+    map<string, map<uint32_t, nodeSrt> > & GraphMap,
+    const map<uint16_t, string> & hapMap,
+    const string& vcfHead,
+    map<string, map<uint32_t, vector<string> > > & vcfInfoMap,
+    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap,
+    const string& sampleType,
+    const uint32_t& samplePloidy,
+    const float& hapKmerCoverage,
+    const string& sampleName,
+    const uint32_t kmerLen,
+    uint32_t haploidNum,
+    uint32_t chrLenThread,
+    const string& transitionProType,
+    const bool& svGenotypeBool,
+    uint32_t threads,
+    const bool & debug,
     const float & minSupportingGQ
 ) {
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Genotyping ...\n";  // print log
+    stage_stream() << "Genotyping ...\n";  // print log
 
     // debug
-    debugGenotype = debug;
-    if (debugGenotype) threads = 1;
+    if (debug) threads = 1;
 
-    // Thread Pool
-    ThreadPool pool(threads);
+    struct Window {
+        map<string, map<uint32_t, nodeSrt>>::iterator chromosome;
+        map<uint32_t, nodeSrt>::iterator begin;
+        map<uint32_t, nodeSrt>::iterator end;
+    };
+    vector<Window> windows;
 
-    // Save the results of multiple threads
-    vector<future<int> > futureOutVec;
-
-    // Initialize the thread pool
-    pool.init();
-
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Applying forward and backward algorithm ...\n";
+    log_stream() << "  - Applying forward and backward algorithm ...\n";
 
     haploidNum = min(haploidNum, static_cast<uint32_t>(hapMap.size()));  // We need more haplotypes for genotyping than are present in the VCF file, so we will use the number of haplotypes from the VCF file instead.
 
     for (auto iter1 = GraphMap.begin(); iter1 != GraphMap.end(); iter1++) {  // map<string, map<uint32_t, nodeSrt> >: map<chr, map<nodeStart, nodeSrt> >
-        // The number of nodes of this chromosome
-        uint64_t chrNodeNum = iter1->second.size();
-
         // chromosome length
         string chromosome = iter1->first;
         uint32_t chrLen;
@@ -89,8 +188,7 @@ int GENOTYPE::genotype(
 
         // Check if the chromosome is present in the reference genome
         if (findIter == mFastaLenMap.end()) {  // if not
-            cerr << "[" << __func__ << "::" << getTime() << "] " 
-                << "'" << chromosome << "' does not exist in the reference genome." << endl;
+            error_stream() << "'" << chromosome << "' does not exist in the reference genome." << endl;
             exit(1);
         } else {  // yes
             chrLen = findIter->second;  // chromosome length
@@ -100,65 +198,37 @@ int GENOTYPE::genotype(
 
         uint32_t stepsNumber = ceil(double(chrLen)/chrLenThreadTmp);  // Step count
 
-        // End position of thread
-        uint32_t threadEndTmp = 0;
-
-        // Submit tasks in a loop
+        // Consecutive half-open ranges own disjoint nodes and retain the original Mb boundaries.
+        auto windowBegin = iter1->second.begin();
         for (uint32_t i = 0; i < stepsNumber; i++) {
-            uint32_t stepEnd = (i + 1) * chrLenThreadTmp;
+            const uint64_t stepEnd = (static_cast<uint64_t>(i) + 1) * chrLenThreadTmp;
+            if (windowBegin == iter1->second.end()) break;
+            auto windowEnd = windowBegin;
+            while (windowEnd != iter1->second.end() && windowEnd->first <= stepEnd) ++windowEnd;
 
-            // End position of previous window
-            uint32_t threadStart = threadEndTmp;
-            
-            if (threadStart >= chrNodeNum) break;  // Reach the end of the node of the chromosome and jump out of the loop
-
-            auto threadEndIterTmp = std::next(iter1->second.begin(), threadStart);
-            for (map<uint32_t, nodeSrt>::iterator iter2 = threadEndIterTmp; iter2 != iter1->second.end(); iter2++) {  // map<nodeStart, nodeSrt>
-                if (iter2->first > stepEnd) break;
-                threadEndTmp++;
-            }
-            uint32_t threadEnd = threadEndTmp;
-
-            // Submit and save results in multiple threads
-            futureOutVec.push_back(
-                pool.submit(
-                    for_bac_post_run, 
-                    iter1, 
-                    ref(hapMap), 
-                    ref(sampleType), 
-                    ref(samplePloidy), 
-                    ref(hapKmerCoverage), 
-                    ref(hapIdxQRmap), 
-                    threadStart, 
-                    threadEnd, 
-                    ref(kmerLen), 
-                    ref(haploidNum), 
-                    ref(transitionProType), 
-                    ref(svGenotypeBool),
-                    ref(vcfInfoMap)
-                )
-            );
+            windows.push_back({iter1, windowBegin, windowEnd});
+            windowBegin = windowEnd;
         }
     }
 
-    // Obtain the return value of function
-    for (auto& futureOut : futureOutVec) {
-        int result = move(futureOut.get());
+    // Workers take the next window as soon as they finish; no FIFO result wait is needed.
+    {
+        ProgressTracker progress(windows.size());
+        ThreadPool pool(threads);
+        pool.parallel_for(windows.size(), [&](size_t index) {
+            const auto& window = windows[index];
+            for_bac_post_run(window.chromosome, hapMap, sampleType, samplePloidy,
+                            hapKmerCoverage, hapIdxQRmap, window.begin, window.end,
+                            kmerLen, haploidNum, transitionProType, svGenotypeBool, vcfInfoMap);
+            progress.hit();
+        });
     }
 
-    // empty vector
-    futureOutVec.clear();
-
-    malloc_trim(0); // 0 is for heap memory
-
-    // Close the thread pool
-    pool.shutdown();
-
-    cerr << endl;
+    malloc_trim(0);
 
     // save
     string outputFileName = sampleName + ".varigraph.vcf.gz";
-    GENOTYPE::save(GraphMap, vcfHead, vcfInfoMap, sampleName, outputFileName, minSupportingGQ);
+    GENOTYPE::save(GraphMap, vcfHead, vcfInfoMap, sampleName, outputFileName, minSupportingGQ, threads);
 
     return 0;
 }
@@ -168,36 +238,36 @@ int GENOTYPE::genotype(
  * @date 2023/12/04
  * @version v1.0.1
  * @brief forward/backward run
- * 
+ *
  * @param startNodeIter        node iterator
  * @param hapMap               haplotype information
  * @param sampleType           specify the genotype of the sample genome (hom/het)
  * @param samplePloidy         sample ploidy
  * @param hapKmerCoverage      haplotype k-mer coverage
  * @param hapIdxQRmap          map<hapIdx, tuple<quotient, remainder> >
- * @param threadStart          iterator start position
- * @param threadEnd            iterator end position
+ * @param newStartNodeIterL    first node of this window
+ * @param newStartNodeIterR    one past the last node of this window
  * @param kmerLen
  * @param haploidNum           the haploid number for genotyping
  * @param transitionProType    transition probability type
  * @param svGenotypeBool       structural variation genotyping only
  * @param vcfInfoMap           VCF information, map<chromosome, map<start, vector> >
- * 
+ *
  * @return 0
 **/
-int GENOTYPE::for_bac_post_run( 
-    map<string, map<uint32_t, nodeSrt> >::iterator startNodeIter, 
-    const map<uint16_t, string> & hapMap, 
-    const string& sampleType, 
-    const uint32_t& samplePloidy, 
-    const float& hapKmerCoverage, 
-    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap, 
-    uint32_t threadStart, 
-    uint32_t threadEnd, 
-    const uint32_t& kmerLen, 
-    const uint32_t& haploidNum, 
-    const string& transitionProType, 
-    const bool& svGenotypeBool, 
+int GENOTYPE::for_bac_post_run(
+    map<string, map<uint32_t, nodeSrt> >::iterator startNodeIter,
+    const map<uint16_t, string> & hapMap,
+    const string& sampleType,
+    const uint32_t& samplePloidy,
+    const float& hapKmerCoverage,
+    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap,
+    map<uint32_t, nodeSrt>::iterator newStartNodeIterL,
+    map<uint32_t, nodeSrt>::iterator newStartNodeIterR,
+    const uint32_t& kmerLen,
+    const uint32_t& haploidNum,
+    const string& transitionProType,
+    const bool& svGenotypeBool,
     const map<string, map<uint32_t, vector<string> > >& vcfInfoMap
 ) {
     string chromosome = startNodeIter->first;  // chromosome
@@ -205,20 +275,14 @@ int GENOTYPE::for_bac_post_run(
     // Check if the chromosome is present in the VCF file
     auto findIter1 = vcfInfoMap.find(chromosome);
     if (findIter1 == vcfInfoMap.end()) {  // if not
-        cerr << "[" << __func__ << "::" << getTime() << "] " 
-            << "'" << chromosome << "' does not exist in the VCF file." << endl;
+        error_stream() << "'" << chromosome << "' does not exist in the VCF file." << endl;
         exit(1);
     }
 
 
-    // Get the forward/backward iterator
-    auto newStartNodeIterL = std::next(startNodeIter->second.begin(), threadStart);
-    auto newStartNodeIterR = std::next(startNodeIter->second.begin(), threadEnd);
-    
     // Check if the iterator is out of range
     if (newStartNodeIterL == startNodeIter->second.end()) {
-        cerr << "[" << __func__ << "::" << getTime() << "] "
-            << "Warning: the start iterator is pointing to the end -> " << chromosome << endl;
+        warning_stream() << "the start iterator is pointing to the end -> " << chromosome << endl;
         return 0;
     }
 
@@ -227,12 +291,12 @@ int GENOTYPE::for_bac_post_run(
     vector<uint16_t> topHapVec;  // Haplotypes screened by Dirichlet distribution
     unordered_map<uint16_t, double> hapIdxScoreMap;  // Likelihood of haplotype occurrence: map<hapIdx, possibility>
     haplotype_selection(
-        chromosome, 
-        newStartNodeIterL, 
-        newStartNodeIterR, 
-        hapMap, 
-        haploidNum, 
-        topHapVec, 
+        chromosome,
+        newStartNodeIterL,
+        newStartNodeIterR,
+        hapMap,
+        haploidNum,
+        topHapVec,
         hapIdxScoreMap
     );
     // Sort topHapVec in ascending order
@@ -241,7 +305,7 @@ int GENOTYPE::for_bac_post_run(
 
     /* ************************************************** 95% confidence interval for average coverage ************************************************** */
     /*
-     To determine whether a k-mer is present in the Bloom filter but does not have a genotype of 0, we check if it falls within the 95% confidence interval of aveKmerCoverage. 
+     To determine whether a k-mer is present in the Bloom filter but does not have a genotype of 0, we check if it falls within the 95% confidence interval of aveKmerCoverage.
      If the k-mer does fall within this interval, it is considered to be present in the genotype 0 haplotype of the current node; otherwise, it is not present.
     */
     double lower = 256.0f;
@@ -265,8 +329,7 @@ int GENOTYPE::for_bac_post_run(
             auto findIter2 = findIter1->second.find(nodeStart);
             // Check if the chromosome is present in the VCF file
             if (findIter2 == findIter1->second.end()) {  // if not
-                cerr << "[" << __func__ << "::" << getTime() << "] " 
-                    << "'" << chromosome << ":" << nodeStart << "' does not exist in the VCF file." << endl;
+                error_stream() << "'" << chromosome << ":" << nodeStart << "' does not exist in the VCF file." << endl;
                 exit(1);
             }
 
@@ -278,66 +341,66 @@ int GENOTYPE::for_bac_post_run(
 
         // hidden state
         vector<HHS> HHSStrVec = GENOTYPE::hidden_states(
-            sampleType, 
-            samplePloidy, 
-            chromosome, 
-            nodeStart, 
-            startNodeIter, 
-            iter1->second, 
-            topHapVec, 
-            hapIdxQRmap, 
-            lower, 
-            upper, 
-            kmerLen, 
+            sampleType,
+            samplePloidy,
+            chromosome,
+            nodeStart,
+            startNodeIter,
+            iter1->second,
+            topHapVec,
+            hapIdxQRmap,
+            lower,
+            upper,
+            kmerLen,
             true
         );
 
         // The anerave coverage and vector of node k-mers, 2023/12/04
         float NodeAveKmerCoverage = hapKmerCoverage;
 
-        if (debugGenotype) {
-            cerr << "start:" << nodeStart << endl;
+        debug_block() {
+            debug_stream() << "start:" << nodeStart << endl;
             for (const auto& [hapVec, HiddenStatesVec, observableScore] : HHSStrVec) {
                 if (hapVec.empty() || HiddenStatesVec.empty()) {
                     continue;
                 }
                 vector<uint16_t> hapVecTmp = hapVec;
-                cerr << "hap:" << join(hapVecTmp, "/") << " h/c/f:\n";
+                diagnostic_stream() << "hap:" << join(hapVecTmp, "/") << " h/c/f:\n";
                 // h/c/f
                 for (const auto& HiddenStates : HiddenStatesVec) {
-                    cerr << setw(3) << +HiddenStates.h << "/" << +HiddenStates.c << "/" << +HiddenStates.f;
+                    diagnostic_stream() << setw(3) << +HiddenStates.h << "/" << +HiddenStates.c << "/" << +HiddenStates.f;
                 }
-                cerr << endl;
+                diagnostic_stream() << endl;
             }
         }
 
         // transition probability
-        long double recombProb = 0.0L;  // Probability of recombination 
+        long double recombProb = 0.0L;  // Probability of recombination
         long double noRecombProb = 0.0L;  // Probability of non-recombination
         // Determine transition probability type
         if (transitionProType == "rec") {
             uint32_t nodeDistence = nodeStart - preNodeEnd;  // The distance from the previous node
             tie(recombProb, noRecombProb) = transition_probabilities(
-                nodeDistence, 
+                nodeDistence,
                 hapMap
             );
         }
 
         // observation matrix
         GENOTYPE::observable_states(
-            NodeAveKmerCoverage, 
-            HHSStrVec, 
+            NodeAveKmerCoverage,
+            HHSStrVec,
             iter1->second
         );
 
-        if (debugGenotype) {
-            cerr << "start:" << nodeStart << endl;
+        debug_block() {
+            debug_stream() << "start:" << nodeStart << endl;
             for (const auto& [hapVec, HiddenStatesVec, observableScore] : HHSStrVec) {
                 if (hapVec.empty() || HiddenStatesVec.empty()) {
                     continue;
                 }
                 vector<uint16_t> hapVecTmp = hapVec;
-                cerr << "hap:" << join(hapVecTmp, "/") << " observableStates:" << observableScore << endl;
+                diagnostic_stream() << "hap:" << join(hapVecTmp, "/") << " observableStates:" << observableScore << endl;
             }
         }
 
@@ -345,26 +408,26 @@ int GENOTYPE::for_bac_post_run(
         // Variable binding, used to modify the score of the forward algorithm in the node corresponding to nodeStart
         auto& HMMScoreVecTmp = startNodeIter->second.at(nodeStart).HMMScoreVec;
         forward(
-            preHMMScoreVec, 
-            hapIdxScoreMap, 
-            recombProb, 
-            noRecombProb, 
-            HHSStrVec, 
+            preHMMScoreVec,
+            hapIdxScoreMap,
+            recombProb,
+            noRecombProb,
+            HHSStrVec,
             HMMScoreVecTmp
         );
 
-        if (debugGenotype) {
-            cerr << "start:" << nodeStart << endl;
+        debug_block() {
+            debug_stream() << "start:" << nodeStart << endl;
             for (const auto& HMMScoreTmp : HMMScoreVecTmp) {
-                cerr << "hap:";
+                diagnostic_stream() << "hap:";
                 for (size_t i = 0; i < HMMScoreTmp.hapVec.size(); i++) {
                     if (i == 0) {
-                        cerr << +HMMScoreTmp.hapVec[i];
+                        diagnostic_stream() << +HMMScoreTmp.hapVec[i];
                     } else {
-                        cerr << "/" << +HMMScoreTmp.hapVec[i];
+                        diagnostic_stream() << "/" << +HMMScoreTmp.hapVec[i];
                     }
                 }
-                cerr << " Alpha:" << HMMScoreTmp.a << endl;
+                diagnostic_stream() << " Alpha:" << HMMScoreTmp.a << endl;
             }
         }
 
@@ -391,8 +454,7 @@ int GENOTYPE::for_bac_post_run(
             auto findIter2 = findIter1->second.find(nodeStart);
             // Check if the chromosome is present in the VCF file
             if (findIter2 == findIter1->second.end()) {  // if not
-                cerr << "[" << __func__ << "::" << getTime() << "] " 
-                    << "'" << chromosome << ":" << nodeStart << "' does not exist in the VCF file." << endl;
+                error_stream() << "'" << chromosome << ":" << nodeStart << "' does not exist in the VCF file." << endl;
                 exit(1);
             }
 
@@ -404,17 +466,17 @@ int GENOTYPE::for_bac_post_run(
 
         // hidden state
         vector<HHS> HHSStrVec = GENOTYPE::hidden_states(
-            sampleType, 
-            samplePloidy, 
-            chromosome, 
-            nodeStart, 
-            startNodeIter, 
-            iter1->second, 
-            topHapVec, 
-            hapIdxQRmap, 
-            lower, 
-            upper, 
-            kmerLen, 
+            sampleType,
+            samplePloidy,
+            chromosome,
+            nodeStart,
+            startNodeIter,
+            iter1->second,
+            topHapVec,
+            hapIdxQRmap,
+            lower,
+            upper,
+            kmerLen,
             false
         );
 
@@ -422,21 +484,21 @@ int GENOTYPE::for_bac_post_run(
         float NodeAveKmerCoverage = hapKmerCoverage;
 
         // transition probability
-        long double recombProb = 0.0L;  // Probability of recombination 
+        long double recombProb = 0.0L;  // Probability of recombination
         long double noRecombProb = 0.0L;  // Probability of non-recombination
         // Determine transition probability type
         if (transitionProType == "rec") {
             uint32_t nodeDistence = preNodeStart - nodeEnd;  // The distance from the previous node
             tie(recombProb, noRecombProb) = transition_probabilities(
-                nodeDistence, 
+                nodeDistence,
                 hapMap
             );
         }
-        
+
         // observation matrix
         GENOTYPE::observable_states(
-            NodeAveKmerCoverage, 
-            HHSStrVec, 
+            NodeAveKmerCoverage,
+            HHSStrVec,
             iter1->second
         );
 
@@ -444,25 +506,25 @@ int GENOTYPE::for_bac_post_run(
         // Variable binding, used to modify the score of the backward algorithm in the node corresponding to nodeStart
         auto& HMMScoreVecTmp = startNodeIter->second.at(nodeStart).HMMScoreVec;
         backward(
-            preHMMScoreVec, 
-            hapIdxScoreMap, 
-            recombProb, 
-            noRecombProb, 
-            HHSStrVec, 
+            preHMMScoreVec,
+            hapIdxScoreMap,
+            recombProb,
+            noRecombProb,
+            HHSStrVec,
             HMMScoreVecTmp
         );
 
-        if (debugGenotype) {
+        debug_block() {
             for (const auto& HMMScoreTmp : HMMScoreVecTmp) {
-                cerr << "start:" << nodeStart << " genotype:";
+                debug_stream() << "start:" << nodeStart << " genotype:";
                 for (size_t i = 0; i < HMMScoreTmp.hapVec.size(); i++) {
                     if (i == 0) {
-                        cerr << +HMMScoreTmp.hapVec[i];
+                        diagnostic_stream() << +HMMScoreTmp.hapVec[i];
                     } else {
-                        cerr << "/" << +HMMScoreTmp.hapVec[i];
+                        diagnostic_stream() << "/" << +HMMScoreTmp.hapVec[i];
                     }
                 }
-                cerr << " Beta:" << HMMScoreTmp.b << endl;
+                diagnostic_stream() << " Beta:" << HMMScoreTmp.b << endl;
             }
         }
 
@@ -481,8 +543,7 @@ int GENOTYPE::for_bac_post_run(
             auto findIter2 = findIter1->second.find(iter1->first);
             // Check if the chromosome is present in the VCF file
             if (findIter2 == findIter1->second.end()) {  // if not
-                cerr << "[" << __func__ << "::" << getTime() << "] " 
-                    << "'" << chromosome << ":" << iter1->first << "' does not exist in the VCF file." << endl;
+                error_stream() << "'" << chromosome << ":" << iter1->first << "' does not exist in the VCF file." << endl;
                 exit(1);
             }
 
@@ -505,7 +566,7 @@ int GENOTYPE::for_bac_post_run(
  * @date 2023/12/13
  * @version v1.0
  * @brief haplotype selection
- * 
+ *
  * @param chromosome            chromosome
  * @param newStartNodeIterL     thread left iterator
  * @param newStartNodeIterR     thread right iterator
@@ -513,16 +574,16 @@ int GENOTYPE::for_bac_post_run(
  * @param haploidNum            the haploid number for genotyping
  * @param topHapVec             Haplotype index for final screening in this block
  * @param hapIdxScoreMap        Likelihood of haplotype occurrence: map<hapIdx, possibility>
- * 
+ *
  * @return void
 **/
 void GENOTYPE::haplotype_selection(
-    const string& chromosome, 
-    const map<uint32_t, nodeSrt>::iterator& newStartNodeIterL, 
-    const map<uint32_t, nodeSrt>::iterator& newStartNodeIterR, 
-    const map<uint16_t, string>& hapMap, 
-    const uint32_t haploidNum, 
-    vector<uint16_t>& topHapVec, 
+    const string& chromosome,
+    const map<uint32_t, nodeSrt>::iterator& newStartNodeIterL,
+    const map<uint32_t, nodeSrt>::iterator& newStartNodeIterR,
+    const map<uint16_t, string>& hapMap,
+    const uint32_t haploidNum,
+    vector<uint16_t>& topHapVec,
     unordered_map<uint16_t, double>& hapIdxScoreMap
 ) {
     // If the number of haplotypes is less than haploidNum, skip screening
@@ -531,7 +592,7 @@ void GENOTYPE::haplotype_selection(
             topHapVec.push_back(pair.first);
         }
     }
-    
+
     // k-mer count of all haplotypes
     vector<uint32_t> hapKmerCountVec(hapMap.size(), 0);
 
@@ -549,14 +610,14 @@ void GENOTYPE::haplotype_selection(
             // if it is 0, skip the k-mer
             // if (kmerCov == 0 || kmerFre > 1) {continue;}
             if (kmerCov <= 1 || kmerFre > 1) {continue;}  // 2023/09/27
-            
+
             //  record the k-mer frequency of each haplotype
             // haplotype information
             vector<bitset<8> > bitsVector;
             for (const auto& hapBit : GraphKmerHashHapStrMapIter->second.BitVec) {
                 bitsVector.push_back(hapBit);
             }
-            
+
             // haplotype
             for (const auto& [hapIdx, _] : hapMap) {  // map<hapIdx, hapName>
 
@@ -580,17 +641,14 @@ void GENOTYPE::haplotype_selection(
         topHapVec = HaplotypeSelectClass.mTopHapVec;
     }
 
-    std::lock_guard<std::mutex> mtx_locker(mtxG);
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Haplotype selection results for " << chromosome << "-" << newStartNodeIterL->first << ":";  // print log
-    for (uint16_t i = 0; i < topHapVec.size(); i++) {
-        uint16_t hapIdxTmp = topHapVec[i];
-        if (i == 0) {
-            cerr << " " << hapIdxTmp;
-        } else {
-            cerr << ", " << hapIdxTmp ;
+    debug_block() {
+        std::lock_guard<std::mutex> mtx_locker(genotypeLogMutex);
+        debug_stream() << "Haplotype selection results for " << chromosome << "-" << newStartNodeIterL->first << ":";
+        for (uint16_t i = 0; i < topHapVec.size(); i++) {
+            diagnostic_stream() << (i == 0 ? " " : ", ") << topHapVec[i];
         }
+        diagnostic_stream() << endl;
     }
-    cerr << endl;
 }
 
 
@@ -599,7 +657,7 @@ void GENOTYPE::haplotype_selection(
  * @date 2023/12/04
  * @version v1.0
  * @brief Hidden states
- * 
+ *
  * @param sampleType          specify the genotype of the sample genome (hom/het)
  * @param samplePloidy        sample ploidy
  * @param chromosome          chromosome
@@ -612,21 +670,21 @@ void GENOTYPE::haplotype_selection(
  * @param upper               95% confidence interval for average coverage
  * @param kmerLen
  * @param filter              Whether to filter GraphKmerHashHapStrMapIterVec
- * 
+ *
  * @return HHSStrVec          vector<HHS>
 **/
 vector<HHS> GENOTYPE::hidden_states(
-    const string& sampleType, 
-    const uint32_t& samplePloidy, 
-    const string& chromosome, 
-    const uint32_t& nodeStart, 
-    map<string, map<uint32_t, nodeSrt> >::iterator startNodeIter, 
-    nodeSrt& node, 
-    const vector<uint16_t>& topHapVec, 
-    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap, 
-    const double& lower, 
-    const double& upper, 
-    const uint32_t& kmerLen, 
+    const string& sampleType,
+    const uint32_t& samplePloidy,
+    const string& chromosome,
+    const uint32_t& nodeStart,
+    map<string, map<uint32_t, nodeSrt> >::iterator startNodeIter,
+    nodeSrt& node,
+    const vector<uint16_t>& topHapVec,
+    const unordered_map<uint16_t, tuple<uint16_t, uint16_t> >& hapIdxQRmap,
+    const double& lower,
+    const double& upper,
+    const uint32_t& kmerLen,
     bool filter
 ) {
     // all haplotype combinations
@@ -638,7 +696,7 @@ vector<HHS> GENOTYPE::hidden_states(
     // Genotype information for each haplotype at this locus: vector<GT>
     const vector<uint16_t>& hapGtVec = node.hapGtVec;
 
-    // Determine whether the haplotype needs to rebuild the k-mers index 
+    // Determine whether the haplotype needs to rebuild the k-mers index
     map<uint16_t, uint32_t> hapNeedIdxNumMap;  // map<hapIdx, number>, The number of HS similar to 2/0/2
 
 
@@ -735,8 +793,7 @@ vector<HHS> GENOTYPE::hidden_states(
 
             // Check if the array is out of bounds
             if (gt >= seqVec.size()) {
-                cerr << "[" << __func__ << "::" << getTime() << "] "
-                    << "Error: Node '"<< chromosome << "-" << nodeStart << "' does not contain sequence information for haplotype " << gt << "." << endl;
+                error_stream() << "Node '"<< chromosome << "-" << nodeStart << "' does not contain sequence information for haplotype " << gt << "." << endl;
                 exit(1);
             }
             // Get ALT sequence
@@ -744,21 +801,21 @@ vector<HHS> GENOTYPE::hidden_states(
 
             // Sequence with upstream and downstream 1 k-mer sequence
             pair<string, string> upDownSeq = construct_index::find_node_up_down_seq(
-                hapIdx, 
-                gt, 
-                seqTmp, 
-                kmerLen - 1, 
-                startNodeIter->second.find(nodeStart), 
+                hapIdx,
+                gt,
+                seqTmp,
+                kmerLen - 1,
+                startNodeIter->second.find(nodeStart),
                 startNodeIter->second
             );
-            
+
             seqTmp = upDownSeq.first + seqTmp + upDownSeq.second;  // Add upstream and downstream sequences
-            
+
             // k-mer indexing
             unordered_set<uint64_t> hashSet = kmerBit::kmer_sketch_genotype(seqTmp, kmerLen);
             hapKmerHashSetMap[hapIdx] = hashSet;
         }
-        
+
         // Update the bitmap of the node
         uint32_t HiddenStatesStrVecIdx = 0;
 
@@ -813,7 +870,6 @@ vector<HHS> GENOTYPE::hidden_states(
 
     // Node's k-mer reassignment
     if (filter) {
-        std::lock_guard<std::mutex> mtx_locker(mtxG);
         node.GraphKmerHashHapStrMapIterVec = GraphKmerHashHapStrMapIterVec;
     }
 
@@ -824,18 +880,18 @@ vector<HHS> GENOTYPE::hidden_states(
 /**
  * @author zezhen du
  * @brief Gets the combination of all haplotypes
- * 
- * @param hapVec        Vector of haplotypes     
+ *
+ * @param hapVec        Vector of haplotypes
  * @param sampleType    specify the genotype of the sample genome (hom/het)
  * @param samplePloidy  sample ploidy (2-8) [2]
  * @param maxHapIdx     Maximum haplotype index
- * 
+ *
  * @return ComHapVec
 **/
 vector<vector<uint16_t> > GENOTYPE::increment_vector(
-    const vector<uint16_t>& hapVec, 
-    const string& sampleType, 
-    const uint32_t& samplePloidy, 
+    const vector<uint16_t>& hapVec,
+    const string& sampleType,
+    const uint32_t& samplePloidy,
     const uint16_t& maxHapIdx
 ) {
     // combination of haplotype name
@@ -854,7 +910,7 @@ vector<vector<uint16_t> > GENOTYPE::increment_vector(
             } else {
                 int32_t quotient = ceil(hap / (float) samplePloidy);
                 uint16_t firstHap = (quotient - 1) * samplePloidy + 1;
-            
+
                 iota(hapVecTmp.begin(), hapVecTmp.end(), firstHap);
 
                 // Ensure haplotype index greater than maxHapIdx are set to 0
@@ -922,11 +978,11 @@ vector<vector<uint16_t> > GENOTYPE::increment_vector(
 /**
  * @author zezhen du
  * @brief Calculate the upper and lower limits of the Poisson distribution
- * 
- * @param lambda     
+ *
+ * @param lambda
  * @param lower      lower limit
  * @param upper      upper limit
- * 
+ *
  * @return void
 **/
 void GENOTYPE::calculate_poisson_interval(const double& lambda, double& lower, double& upper) {
@@ -945,10 +1001,10 @@ void GENOTYPE::calculate_poisson_interval(const double& lambda, double& lower, d
  * @date 2023/07/29
  * @version v1.0
  * @brief Transition probabilities
- * 
+ *
  * @param nodeDistence   distance between nodes
  * @param hapMap         Haplotype information, output by construct
- * 
+ *
  * @return pair<long double, long double>   recombProb, noRecombProb
 **/
 pair<long double, long double> GENOTYPE::transition_probabilities(const uint32_t & nodeDistence, const map<uint16_t, string> & hapMap)
@@ -958,8 +1014,8 @@ pair<long double, long double> GENOTYPE::transition_probabilities(const uint32_t
     uint16_t populationSize = hapMap.size();  // population size
     double recombRate = 1.26;  // recombination rate
     long double distance = nodeDistence * 0.000004L * ((long double) recombRate) * effectivePopulationSize;  // d
-    long double recombProb = (1.0L - exp(-distance / (long double) populationSize) )* (1.0L / (long double) populationSize);
-    long double noRecombProb = exp(-distance / (long double) populationSize) + recombProb;
+    long double recombProb = (1.0L - exp_ld(-distance / (long double) populationSize) )* (1.0L / (long double) populationSize);
+    long double noRecombProb = exp_ld(-distance / (long double) populationSize) + recombProb;
     return make_pair(recombProb, noRecombProb);  // Returns the probabilities of recombination and nonrecombination
 }
 
@@ -969,16 +1025,16 @@ pair<long double, long double> GENOTYPE::transition_probabilities(const uint32_t
  * @date 2023/09/06
  * @version v1.0
  * @brief Observable states
- * 
+ *
  * @param aveKmerCoverage      Average kmer coverage
  * @param HHSStrVec            All hidden states of node, output by hidden_states
  * @param node                 All information about node
- * 
+ *
  * @return void
 **/
 void GENOTYPE::observable_states(
-    const float & aveKmerCoverage, 
-    vector<HHS>& HHSStrVec, 
+    const float & aveKmerCoverage,
+    vector<HHS>& HHSStrVec,
     nodeSrt & node
 ) {
     // 95% confidence interval for aveKmerCoverage
@@ -1000,16 +1056,12 @@ void GENOTYPE::observable_states(
             find_most_likely_depth(h, c, f, aveKmerCoverage, lower, upper);
 
             if (h == 0) {
-                if (debugGenotype) {
-                    cerr << join(HHSStr.hapVec, "/") << ": " << +h << " " << aveKmerCoverage << " " << +c << " " << geometric(get_error_param(aveKmerCoverage), c) << " " << result << endl;
-                }
+                debug_stream() << join(HHSStr.hapVec, "/") << ": " << +h << " " << aveKmerCoverage << " " << +c << " " << geometric(get_error_param(aveKmerCoverage), c) << " " << result << endl;
 
                 result *= geometric(get_error_param(aveKmerCoverage), c);
             } else {
-                if (debugGenotype) {
-                    cerr << join(HHSStr.hapVec, "/") << ": " << +h << " " << aveKmerCoverage << " " << +c << " " << poisson(aveKmerCoverage * h, c) << " " << result << endl;
-                }
-                
+                debug_stream() << join(HHSStr.hapVec, "/") << ": " << +h << " " << aveKmerCoverage << " " << +c << " " << poisson(aveKmerCoverage * h, c) << " " << result << endl;
+
                 result *= poisson(aveKmerCoverage * h, c);
             }
         }
@@ -1021,21 +1073,21 @@ void GENOTYPE::observable_states(
  * @date 2022/12/23
  * @version v1.0
  * @brief poisson
- * 
+ *
  * @param mean         average k-mer coverage of nodes
  * @param value        k-mer coverage
- * 
+ *
  * @return poisson
 **/
 long double GENOTYPE::poisson(
-    long double mean, 
+    long double mean,
     uint8_t value
 ) {
     long double sum = 0.0L;
     int v = (int) value;
     for (size_t i = 1; i <= value; ++i) sum += log(i);
-    long double log_val = -mean + v * log(mean) - sum;
-    return exp(log_val);
+    long double log_val = -mean + v * log_ld(mean) - sum;
+    return exp_ld(log_val);
 }
 
 /**
@@ -1043,9 +1095,9 @@ long double GENOTYPE::poisson(
  * @date 2022/12/23
  * @version v1.0
  * @brief get_error_param
- * 
+ *
  * @param aveKmerCoverage         Average coverage of k-mer
- * 
+ *
  * @return Correct rate
 **/
 double GENOTYPE::get_error_param(double aveKmerCoverage)
@@ -1068,10 +1120,10 @@ double GENOTYPE::get_error_param(double aveKmerCoverage)
  * @date 2022/12/23
  * @version v1.0
  * @brief geometric, the return state when the hidden state is 0
- * 
+ *
  * @param p         Correct rate, output by get_error_param
  * @param value     coverage
- * 
+ *
  * @return geometric
 **/
 // long double GENOTYPE::geometric(long double p, uint8_t value) {
@@ -1095,10 +1147,10 @@ double GENOTYPE::get_error_param(double aveKmerCoverage)
 long double GENOTYPE::geometric(long double p, uint8_t value) {
     long double prior_prob = prior(p);
     long double likelihood_prob = likelihood(p, value);
-    
+
     // Calculate the posterior probability
     long double posterior_prob = (likelihood_prob * prior_prob);
-    
+
     return posterior_prob;
 }
 
@@ -1106,7 +1158,7 @@ long double GENOTYPE::geometric(long double p, uint8_t value) {
 long double GENOTYPE::prior(long double p) {
     long double mean = 0.5; // The mean of the normal distribution
     long double variance = 0.05; // Variance of the normal distribution
-    long double prior_prob = (1 / (std::sqrt(2 * M_PI * variance))) * std::exp(-std::pow(p - mean, 2) / (2 * variance));
+    long double prior_prob = (1 / (std::sqrt(2 * M_PI * variance))) * exp_ld(-std::pow(p - mean, 2) / (2 * variance));
     return prior_prob;
 }
 
@@ -1115,7 +1167,7 @@ long double GENOTYPE::likelihood(long double p, uint8_t value) {
     // Use the binomial distribution as the likelihood function
     long double q = 1.0 - p; // The probability of reading as sequencing error
     // long double likelihood = (std::pow(q, value/4)) * (std::pow(p, (1 - value)));  // 2023/09/14 -> better for plant's genomes
-    long double likelihood = (std::pow(q, value)) * (std::pow(p, (1 - value)));  // 2023/09/14 -> better for plant's and animal's genomes
+    long double likelihood = (powi_ld(q, value)) * (powi_ld(p, (1 - value)));  // 2023/09/14 -> better for plant's and animal's genomes
     return likelihood;
 }
 
@@ -1123,22 +1175,22 @@ long double GENOTYPE::likelihood(long double p, uint8_t value) {
  * @author zezhen du
  * @date 2023/12/04
  * @brief find_most_likely_depth
- * 
+ *
  * @param h                   hidden state
  * @param c                   k-mer coverage
  * @param f                   k-mer frequency
  * @param aveKmerCoverage     Average depth
  * @param lower               95% confidence interval for average coverage
  * @param upper               95% confidence interval for average coverage
- * 
+ *
  * @return void
 **/
 void GENOTYPE::find_most_likely_depth(
-    const uint8_t& h, 
-    uint8_t& c, 
-    const uint8_t& f, 
-    const float& aveKmerCoverage, 
-    const double& lower, 
+    const uint8_t& h,
+    uint8_t& c,
+    const uint8_t& f,
+    const float& aveKmerCoverage,
+    const double& lower,
     const double& upper
 ) {
     // 2023/12/04 - ho
@@ -1162,22 +1214,22 @@ void GENOTYPE::find_most_likely_depth(
  * @date 2023/11/29
  * @version v1.0
  * @brief forward algorithm
- * 
+ *
  * @param preHMMScoreVec        Alpha of previous state
  * @param hapIdxScoreMap        Likelihood of haplotype occurrence: map<hapIdx, possibility>
  * @param recombProb            probability of recombination
  * @param noRecombProb          Probability of non-recombination
  * @param HHSStrVec             observation matrix
  * @param HMMScoreVec           Alpha of this state
- * 
+ *
  * @return void
 **/
 void GENOTYPE::forward(
-    const vector<HMMScore>& preHMMScoreVec, 
-    const unordered_map<uint16_t, double>& hapIdxScoreMap, 
-    const long double& recombProb, 
-    const long double& noRecombProb, 
-    const vector<HHS>& HHSStrVec, 
+    const vector<HMMScore>& preHMMScoreVec,
+    const unordered_map<uint16_t, double>& hapIdxScoreMap,
+    const long double& recombProb,
+    const long double& noRecombProb,
+    const vector<HHS>& HHSStrVec,
     vector<HMMScore>& HMMScoreVec
 )
 {
@@ -1204,8 +1256,7 @@ void GENOTYPE::forward(
                     for (const auto hapIdx : hapVec) {
                         auto findIter = hapIdxScoreMap.find(hapIdx);
                         if (findIter == hapIdxScoreMap.end()) {
-                            cerr << "[" << __func__ << "::" << getTime() << "] " 
-                                << "'" << hapIdx << "' does not exist in 'hapIdxScoreMap'." << endl;
+                            error_stream() << "'" << hapIdx << "' does not exist in 'hapIdxScoreMap'." << endl;
                             exit(1);
                         }
                         resultTmp *= findIter->second;
@@ -1219,20 +1270,20 @@ void GENOTYPE::forward(
                     std::set_intersection(hapVec.begin(), hapVec.end(),
                                         HMMScoreTmp.hapVec.begin(), HMMScoreTmp.hapVec.end(),
                                         std::back_inserter(intersection));
-                    
+
                     int32_t noRecombNum = intersection.size();  // Number of noRecomb
                     int32_t recombNum = hapNum - noRecombNum;  // Number of recomb
 
                     // score
-                    result += HMMScoreTmp.a * pow(noRecombProb, noRecombNum)  * pow(recombProb, recombNum) * observableScore;
+                    result += HMMScoreTmp.a * powi_ld(noRecombProb, noRecombNum)  * powi_ld(recombProb, recombNum) * observableScore;
                 }
             }
         }
-        
+
         alphaVecTmp.push_back(result);
         alphaSumTmp += result;
     }
-    
+
     // Standardize to prevent the value from being too small and return to zero
     if (alphaSumTmp > 0.0L) {
         transform(alphaVecTmp.begin(), alphaVecTmp.end(), alphaVecTmp.begin(), bind(divides<long double>(), placeholders::_1, alphaSumTmp));
@@ -1249,8 +1300,6 @@ void GENOTYPE::forward(
             continue;
         }
 
-        // Multithreaded Data Lock
-        std::lock_guard<std::mutex> mtx_locker(mtxG);
         HMMScoreVec[indexTmp].a = alphaVecTmp[indexTmp];
         HMMScoreVec[indexTmp].hapVec = hapVec;
         indexTmp++;
@@ -1263,22 +1312,22 @@ void GENOTYPE::forward(
  * @date 2023/11/29
  * @version v1.0
  * @brief backward algorithm
- * 
+ *
  * @param preHMMScoreVec        Beta of previous state
  * @param hapIdxScoreMap        Likelihood of haplotype occurrence: map<hapIdx, possibility>
  * @param recombProb            probability of recombination
  * @param noRecombProb          Probability of non-recombination
  * @param HHSStrVec             observation matrix
  * @param HMMScoreVec           Beta of this state
- * 
+ *
  * @return void
 **/
 void GENOTYPE::backward(
-    const vector<HMMScore>& preHMMScoreVec, 
-    const unordered_map<uint16_t, double>& hapIdxScoreMap, 
-    const long double& recombProb, 
-    const long double& noRecombProb, 
-    const vector<HHS>& HHSStrVec, 
+    const vector<HMMScore>& preHMMScoreVec,
+    const unordered_map<uint16_t, double>& hapIdxScoreMap,
+    const long double& recombProb,
+    const long double& noRecombProb,
+    const vector<HHS>& HHSStrVec,
     vector<HMMScore>& HMMScoreVec
 )
 {
@@ -1305,13 +1354,12 @@ void GENOTYPE::backward(
                     for (const auto hapIdx : hapVec) {
                         auto findIter = hapIdxScoreMap.find(hapIdx);
                         if (findIter == hapIdxScoreMap.end()) {
-                            cerr << "[" << __func__ << "::" << getTime() << "] " 
-                                << "'" << hapIdx << "' does not exist in 'hapIdxScoreMap'." << endl;
+                            error_stream() << "'" << hapIdx << "' does not exist in 'hapIdxScoreMap'." << endl;
                             exit(1);
                         }
                         resultTmp *= findIter->second;
                     }
-                    
+
                     // score
                     result += resultTmp;
                 } else {  // recombination rate
@@ -1320,12 +1368,12 @@ void GENOTYPE::backward(
                     std::set_intersection(hapVec.begin(), hapVec.end(),
                                         HMMScoreTmp.hapVec.begin(), HMMScoreTmp.hapVec.end(),
                                         std::back_inserter(intersection));
-                    
+
                     int32_t noRecombNum = intersection.size();  // Number of noRecomb
                     int32_t recombNum = hapNum - noRecombNum;  // Number of recomb
 
                     // score
-                    result += HMMScoreTmp.b * pow(noRecombProb, noRecombNum) * pow(recombProb, recombNum) * observableScore;
+                    result += HMMScoreTmp.b * powi_ld(noRecombProb, noRecombNum) * powi_ld(recombProb, recombNum) * observableScore;
                 }
             }
         }
@@ -1349,8 +1397,6 @@ void GENOTYPE::backward(
             continue;
         }
 
-        // Multithreaded Data Lock
-        std::lock_guard<std::mutex> mtx_locker(mtxG);
         HMMScoreVec[indexTmp].b = betaVecTmp[indexTmp];
         indexTmp++;
     }
@@ -1361,16 +1407,16 @@ void GENOTYPE::backward(
  * @date 2023/07/27
  * @version v1.0.1
  * @brief Posterior probability
- * 
+ *
  * @param nodeStart         Starting position of the node
  * @param nodePtr           Pointer to the node
  * @param topHapVec         Haplotypes screened by Dirichlet distribution
- * 
+ *
  * @return 0
 **/
 int GENOTYPE::posterior(
-    uint32_t nodeStart, 
-    nodeSrt* nodePtr, 
+    uint32_t nodeStart,
+    nodeSrt* nodePtr,
     vector<uint16_t>& topHapVec
 ) {
     if (nodePtr == nullptr) {return 0;}
@@ -1421,22 +1467,20 @@ int GENOTYPE::posterior(
     for (const auto& HMMScoreTmp : (*nodePtr).HMMScoreVec) {
         denominator += HMMScoreTmp.a * HMMScoreTmp.b;
 
-        if (debugGenotype) {
-            cerr << "start:" << nodeStart << " haplotype:";
+        debug_block() {
+            debug_stream() << "start:" << nodeStart << " haplotype:";
             for (const auto& hap : HMMScoreTmp.hapVec) {
-                cerr << +hap << " ";
+                diagnostic_stream() << +hap << " ";
             }
-            cerr << "genotype:";
+            diagnostic_stream() << "genotype:";
             for (const auto& hap : HMMScoreTmp.hapVec) {
-                cerr << +hapGtVec[hap] << " ";
+                diagnostic_stream() << +hapGtVec[hap] << " ";
             }
-            cerr <<"alpha:" << HMMScoreTmp.a << " beta:" << HMMScoreTmp.b << " alpha*beta:" << HMMScoreTmp.a * HMMScoreTmp.b << endl;
+            diagnostic_stream() <<"alpha:" << HMMScoreTmp.a << " beta:" << HMMScoreTmp.b << " alpha*beta:" << HMMScoreTmp.a * HMMScoreTmp.b << endl;
         }
     }
 
-    if (debugGenotype) {
-        cerr << "denominator: " << denominator << endl;
-    }
+    debug_stream() << "denominator: " << denominator << endl;
 
     // Record the sum probability of each genotype
     map<string, long double> genotypeProbabilitySumMap;  // map<genotype, probability>
@@ -1487,8 +1531,6 @@ int GENOTYPE::posterior(
 
         if (genotypeStr != highestSumScoreGenotype) continue;  // Only the highestSumScoreGenotype is retained
 
-        // Multithreaded Data Lock
-        std::lock_guard<std::mutex> mtx_locker(mtxG);
 
         posteriorInfo.probability = highestScore;  // Posterior probability
 
@@ -1512,8 +1554,7 @@ int GENOTYPE::posterior(
         }
     }
 
-    // Multithreaded Data Lock
-    std::lock_guard<std::mutex> mtx_locker(mtxG);
+    // This node belongs exclusively to the current window.
 
     // Memory Deallocation
     vector<HMMScore>().swap((*nodePtr).HMMScoreVec);
@@ -1527,19 +1568,19 @@ int GENOTYPE::posterior(
  * @date 2023/12/08
  * @version v1.0.1
  * @brief Number of node-unique k-mers, UK
- * 
+ *
  * @param GraphKmerHashHapStrMapIterVec      Iterator pointing to mGraphKmerHashHapStrMap, vector<iter>
- * 
+ *
  * @return uniqueKmerNum
 **/
 uint8_t GENOTYPE::get_UK(
     const vector<unordered_map<uint64_t, kmerCovFreBitVec>::const_iterator>& GraphKmerHashHapStrMapIterVec
 ) {
     uint8_t uniqueKmerNum = 0;
-    
+
     for (const auto& GraphKmerHashHapStrMapIter : GraphKmerHashHapStrMapIterVec) {  // use structured bindings to access only the key
         if (GraphKmerHashHapStrMapIter->second.f > 1) continue;
-        
+
         if (uniqueKmerNum < UINT8_MAX) uniqueKmerNum++;
     }
     return uniqueKmerNum;
@@ -1551,13 +1592,13 @@ uint8_t GENOTYPE::get_UK(
  * @date 2023/07/27
  * @version v1.0.1
  * @brief calculate Phred Scaled
- * 
+ *
  * @param value       Posterior probability
- * 
+ *
  * @return Phred Scaled
 **/
 double GENOTYPE::cal_phred_scaled(long double value) {
-    return (value >= 1.0) ? 99 : (-10 * log10(1.0 - value));
+    return (value >= 1.0) ? 99 : (-10 * log10_ld(1.0 - value));
 }
 
 
@@ -1566,36 +1607,48 @@ double GENOTYPE::cal_phred_scaled(long double value) {
  * @date 2023/07/12
  * @version v1.0
  * @brief save result
- * 
+ *
  * @param GraphMap            construct_index output result, map<string, map<uint32_t, nodeSrt>>
  * @param vcfHead             the VCF file comment lines
  * @param vcfInfoMap          vcf information, for output
  * @param sampleName          sample name
  * @param outputFileName      output file information
  * @param minSupportingGQ     minimum site quality (GQ) value for genotype
- * 
+ * @param threads             threads for BGZF compression
+ *
  * @return 0
 **/
 int GENOTYPE::save(
-    map<string, map<uint32_t, nodeSrt> > & GraphMap, 
-    string vcfHead, 
-    map<string, map<uint32_t, vector<string> > > & vcfInfoMap, 
-    const string& sampleName, 
-    const string & outputFileName, 
-    const float& minSupportingGQ
+    map<string, map<uint32_t, nodeSrt> > & GraphMap,
+    string vcfHead,
+    map<string, map<uint32_t, vector<string> > > & vcfInfoMap,
+    const string& sampleName,
+    const string & outputFileName,
+    const float& minSupportingGQ,
+    const uint32_t threads
 ) {
-    cerr << "[" << __func__ << "::" << getTime() << "] " << "Wrote genotyped variants to '" << outputFileName << "' \n\n";
+    stage_stream() << "Writing genotyped variants: " << outputFileName << '\n';
 
     std::stringstream oss;
     static const uint64_t CACHE_SIZE = 1024 * 1024 * 10;  // Cache size is 10mb
-    oss.str().reserve(CACHE_SIZE);
     // Format the output string with two decimal places
     oss << std::fixed << std::setprecision(1);
 
     // save the VCF file comment lines
     oss << vcfHead + "\t" + sampleName + "\n";
 
-    SAVE SAVEClass(outputFileName);
+    // BGZF output (readable by gzip); blocks are compressed by up to max_bgzf_threads threads
+    BgzfFile output = open_bgzf(outputFileName, "w", threads);
+    if (!output) throw runtime_error("Cannot open output '" + outputFileName + "'.");
+    auto write_buffer = [&]() {
+        const string outTxt = oss.str();
+        if (bgzf_write(output.get(), outTxt.data(), outTxt.size()) != static_cast<ssize_t>(outTxt.size())) {
+            throw runtime_error("Cannot write gzip output '" + outputFileName + "'.");
+        }
+        // empty oss
+        oss.str("");
+        oss.clear();
+    };
 
     for (const auto& [chromosome, startVcfInfoMap] : vcfInfoMap) {
         // Check if the chromosome is in the posterior probability table
@@ -1654,12 +1707,12 @@ int GENOTYPE::save(
 
                 // Genotype
                 oss << "\t" << join(gtTxtVec, "/");
-                
+
                 // Genotype quality , Genotype posterior probabilities, Number of allele k-mers
-                oss << ":" << GQ << ":" 
-                    << posteriorInfo.probability << ":" 
+                oss << ":" << GQ << ":"
+                    << posteriorInfo.probability << ":"
                     << join(posteriorInfo.kmerNumVec, ",") << ":" ;
-                
+
                 // Coverage of allele k-mers
                 for (size_t i = 0; i < posteriorInfo.kmerAveCovVec.size(); i++) {
                     if (i == 0) {
@@ -1668,29 +1721,20 @@ int GENOTYPE::save(
                         oss << "," << posteriorInfo.kmerAveCovVec[i];
                     }
                 }
-                
+
                 // Number of node-unique k-mers, UK
                 oss << ":" << +posteriorInfo.uniqueKmerNum << "\n";
             }
-            
+
             // Check the buffer size, if it exceeds the maximum, write the buffer content to the file and empty the buffer
-            if (oss.tellp() > CACHE_SIZE) {
-                string outTxt = oss.str();
-                SAVEClass.save(outTxt);
-                // empty oss
-                oss.str("");
-                oss.clear();
-            }
+            if (oss.tellp() > CACHE_SIZE) write_buffer();
         }
     }
 
-    if (oss.tellp() > 0) {
-        string outTxt = oss.str();
-        SAVEClass.save(outTxt);
-        // empty oss
-        oss.str("");
-        oss.clear();
-    }
+    if (oss.tellp() > 0) write_buffer();
+
+    if (bgzf_close(output.release()) < 0) throw runtime_error("Cannot finish gzip output '" + outputFileName + "'.");
+    log_stream() << "  - Output: " << outputFileName << '\n';
 
     return 0;
 }

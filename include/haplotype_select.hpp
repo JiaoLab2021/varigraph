@@ -1,5 +1,4 @@
-#ifndef HAPLOTYPE_SELECT_HPP
-#define HAPLOTYPE_SELECT_HPP
+#pragma once
 
 #include <iostream>
 #include <vector>
@@ -50,5 +49,3 @@ public:
 
     unordered_map<uint16_t, double> get_top_indices(int numIndices);
 };
-
-#endif

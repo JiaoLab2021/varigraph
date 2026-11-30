@@ -1,5 +1,4 @@
-#ifndef COUNTING_BLOOM_FILTER_HPP
-#define COUNTING_BLOOM_FILTER_HPP
+#pragma once
 
 #include <iostream>
 #include <bitset>
@@ -94,5 +93,3 @@ protected:
     // MurmurHash3 hash function
     uint64_t _murmur_hash(const void* key, int len, unsigned int seed);
 };
-
-#endif

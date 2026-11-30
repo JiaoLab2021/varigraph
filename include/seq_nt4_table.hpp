@@ -1,6 +1,5 @@
 // seq_nt4_table.hpp
-#ifndef SEQ_NT4_TABLE_H
-#define SEQ_NT4_TABLE_H
+#pragma once
 
 inline unsigned char seq_nt4_table[256] = {
 	0, 1, 2, 3,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,
@@ -20,5 +19,3 @@ inline unsigned char seq_nt4_table[256] = {
 	4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,
 	4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4
 };
-
-#endif // SEQ_NT4_TABLE_H

@@ -1,5 +1,4 @@
-#ifndef SYS_HPP
-#define SYS_HPP
+#pragma once
 
 #include <stdio.h>
 #include <sys/resource.h>
@@ -26,5 +25,3 @@ double realtime() {
     gettimeofday(&tp, NULL);
     return tp.tv_sec + tp.tv_usec * 1e-6;
 }
-
-#endif
