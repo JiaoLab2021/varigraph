@@ -117,9 +117,9 @@ varigraph genotype --load-graph graph.bin -s samples.cfg --use-depth
 
 *  Du, ZZ., He, JB., et al. [Varigraph: An accurate and widely applicable pangenome graph-based variant genotyper for diploid and polyploid genomes.][varigraph_article] Molecular Plant (2025)
 
-## Help and documentation
+## Documentation
 
-`varigraph <command> -h` shows all options of a command. The [varigraph documentation](https://varigraph.readthedocs.io) explains each command, the input and output files and all options.
+The [varigraph documentation](https://varigraph.readthedocs.io) explains each command, the input and output files and all options.
 
 ## License
 
