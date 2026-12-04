@@ -1,9 +1,11 @@
 """Propose a Varigraph release against the current Bioconda recipe."""
 
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import urlencode
 
 from conda.models.version import VersionOrder
@@ -17,10 +19,84 @@ VERSION_TEXT = r"[0-9][0-9A-Za-z]*(?:[._-][0-9A-Za-z]+)*"
 DERIVED_VERSION = 'version | replace("_", "-")'
 URL = "https://github.com/JiaoLab2021/varigraph/releases/download/"
 ARCHIVE = "{{ upstream_version }}/varigraph-v{{ upstream_version }}-src.tar.gz"
+REVIEW_COMMENT = "@BiocondaBot please add label"
+REVIEW_LABEL = "please review & merge"
 
 
 def command(*args):
     return subprocess.check_output(args, text=True).strip()
+
+
+def eligible(pr):
+    branch = pr["head"]["ref"]
+    return (pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "master"
+            and pr["user"]["login"] == OWNER
+            and (pr["head"]["repo"] or {}).get("full_name") == f"{OWNER}/bioconda-recipes"
+            and (branch == "add-varigraph" or re.fullmatch("update-varigraph-" + VERSION_TEXT, branch))
+            and not any(label["name"] == REVIEW_LABEL for label in pr["labels"]))
+
+
+def request_reviews():
+    """Ask BiocondaBot for review once the recipe PR's current revision passes CI."""
+    if command("gh", "api", "user", "--jq", ".login") != OWNER:
+        raise SystemExit(f"BIOCONDA_PR_TOKEN must belong to {OWNER}.")
+    api = f"repos/{UPSTREAM}"
+    pulls = json.loads(command("gh", "pr", "list", "--repo", UPSTREAM, "--base", "master",
+                               "--author", OWNER, "--state", "open", "--limit", "1000",
+                               "--json", "number,headRefName"))
+    for pull in pulls:
+        if pull["headRefName"] == "add-varigraph" or pull["headRefName"].startswith("update-varigraph-"):
+            request_review(api, pull["number"])
+
+
+def request_review(api, number):
+    endpoint = f"{api}/pulls/{number}"
+    pr = json.loads(command("gh", "api", endpoint))
+    if not eligible(pr):
+        return
+    tip = pr["head"]["sha"]
+    revision = f"{api}/commits/{tip}"
+    checks = json.loads(command("gh", "api", f"{revision}/check-runs?filter=latest&per_page=100"))
+    runs = checks["check_runs"]
+    if len(runs) != checks["total_count"]:
+        return
+    if any(
+        r["status"] != "completed" or r["conclusion"] not in ("success", "neutral", "skipped")
+        for r in runs
+    ):
+        return
+    statuses = json.loads(command("gh", "api", f"{revision}/status"))
+    if statuses["total_count"] and statuses["state"] != "success":
+        return
+
+    # Some required jobs only appear after Linux completes. Read the base branch's rules.
+    base = json.loads(command("gh", "api", f"{api}/branches/master"))
+    required = base["protection"]["required_status_checks"]["checks"]
+    passed = [r for r in runs if r["conclusion"] == "success"]
+    if not any(r["app"]["slug"] == "circleci-checks" and r["name"] == "build and test (ARM)" for r in passed):
+        return
+    app_checks = {(r["name"], r["app"]["id"]) for r in passed}
+    names = {r["name"] for r in passed} | {s["context"] for s in statuses["statuses"] if s["state"] == "success"}
+    if not required or any(c["context"] not in names or
+                           (c.get("app_id") not in (None, -1) and (c["context"], c["app_id"]) not in app_checks)
+                           for c in required):
+        return
+
+    files = json.loads(command("gh", "api", f"{endpoint}/files?per_page=100"))
+    prefix = f"{RECIPE.parent}/"
+    if not files or len(files) != pr["changed_files"] or any(
+        not f["filename"].startswith(prefix) or not f.get("previous_filename", f["filename"]).startswith(prefix)
+        for f in files
+    ):
+        return
+    pages = json.loads(command("gh", "api", "--paginate", "--slurp", f"{api}/issues/{number}/comments?per_page=100"))
+    if any(c["user"]["login"] == OWNER and c["body"].strip().casefold() == REVIEW_COMMENT.casefold()
+           for page in pages for c in page):
+        return
+    latest = json.loads(command("gh", "api", endpoint))
+    if eligible(latest) and latest["head"]["sha"] == tip:
+        command("gh", "pr", "comment", str(number), "--repo", UPSTREAM, "--body", REVIEW_COMMENT)
+        print(f"Requested Bioconda review for {latest['html_url']}")
 
 
 def field(text, section, key, value_pattern):
@@ -144,4 +220,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--request-review"]:
+        request_reviews()
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("Usage: update_bioconda.py [--request-review]")
