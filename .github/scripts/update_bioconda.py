@@ -1,0 +1,147 @@
+"""Propose a Varigraph release against the current Bioconda recipe."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+from urllib.parse import urlencode
+
+from conda.models.version import VersionOrder
+
+
+RECIPE = Path("recipes/varigraph/meta.yaml")
+UPSTREAM = "bioconda/bioconda-recipes"
+OWNER = "duzezhen"
+FORK = f"https://github.com/{OWNER}/bioconda-recipes.git"
+VERSION_TEXT = r"[0-9][0-9A-Za-z]*(?:[._-][0-9A-Za-z]+)*"
+DERIVED_VERSION = 'version | replace("_", "-")'
+URL = "https://github.com/JiaoLab2021/varigraph/releases/download/"
+ARCHIVE = "{{ upstream_version }}/varigraph-v{{ upstream_version }}-src.tar.gz"
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def field(text, section, key, value_pattern):
+    block = re.search(rf"^{section}:\n((?:[ \t].*\n|\n)*)", text, re.MULTILINE)
+    if block:
+        matches = list(re.finditer(rf"^  {key}: ({value_pattern})(?=[ \t]*(?:#.*)?$)",
+                                   block[1], re.MULTILINE))
+        if len(matches) == 1:
+            start, end = matches[0].span(1)
+            return block.start(1) + start, block.start(1) + end
+    raise ValueError(f"Expected one {section}.{key} in {RECIPE}")
+
+
+def declaration(text, name, pattern):
+    matches = list(re.finditer(rf"^{{%\s*set\s+{name}\s*=\s*({pattern})\s*%}}$", text, re.MULTILINE))
+    if len(matches) != 1:
+        raise ValueError(f"Expected one supported {name} declaration in {RECIPE}")
+    return matches[0].span(1)
+
+
+def updated_recipe(text, tag, digest, *, verify_proposal=False):
+    raw = tag.removeprefix("v")
+    version = raw.lower().replace("-", "_")
+    version_span = declaration(text, "version", rf'"{VERSION_TEXT}"')
+    current = text[slice(*version_span)][1:-1]
+    candidate, installed = VersionOrder(version), VersionOrder(current)
+    if verify_proposal and candidate != installed:
+        raise ValueError(f"Existing PR proposes {current} but this release maps to {version}")
+    if candidate < installed:
+        if re.fullmatch(re.escape(current) + r"_r[0-9]+", version):
+            raise ValueError(f"Conda sorts {version} below {current}. Use a higher base version for this revision.")
+        print(f"Bioconda already carries a newer version ({current}).")
+        return None
+
+    upstream_span = declaration(text, "upstream_version", rf'{re.escape(DERIVED_VERSION)}|"{VERSION_TEXT}"')
+    expression = text[slice(*upstream_span)]
+    upstream = current.replace("_", "-") if expression == DERIVED_VERSION else expression[1:-1]
+    url_span = field(text, "source", "url", re.escape(URL) + "v?" + re.escape(ARCHIVE))
+    current_tag = ("v" if text[slice(*url_span)].startswith(URL + "v") else "") + upstream
+    checksum = field(text, "source", "sha256", "[0-9a-f]{64}")
+    if candidate == installed:
+        if tag != current_tag or text[slice(*checksum)] != digest:
+            raise ValueError(f"Release {tag} conflicts with {current_tag} at Conda version {current}")
+        print(f"The recipe already carries {tag} with this checksum.")
+        return None
+
+    number = field(text, "build", "number", "[0-9]+")
+    prefix = "v" if tag.startswith("v") else ""
+    edits = [(version_span, f'"{version}"'), (checksum, digest), (number, "0"),
+             (upstream_span, DERIVED_VERSION if version.replace("_", "-") == raw else f'"{raw}"'),
+             (url_span, URL + prefix + ARCHIVE)]
+    for (left, right), replacement in sorted(edits, reverse=True):
+        text = text[:left] + replacement + text[right:]
+    return text
+
+
+def main():
+    tag = os.environ["RELEASE_TAG"]
+    digest = os.environ["SOURCE_SHA256"]
+    raw = tag.removeprefix("v")
+    if not re.fullmatch(VERSION_TEXT, raw):
+        raise ValueError(f"Expected a numeric-leading release version with optional v prefix, got {tag}")
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Expected a verified release SHA-256")
+    version = raw.lower().replace("-", "_")
+    if not RECIPE.is_file():
+        print("::warning::Waiting for the first Varigraph recipe to merge into Bioconda. "
+              "If this is a newer release, run this workflow again after that merge.")
+        return
+    updated = updated_recipe(RECIPE.read_text(), tag, digest)
+    if updated is None:
+        return
+
+    if not os.environ.get("GH_TOKEN"):
+        raise SystemExit("Set the BIOCONDA_PR_TOKEN Actions secret in the Varigraph repository.")
+    if command("gh", "api", "user", "--jq", ".login") != OWNER:
+        raise SystemExit(f"BIOCONDA_PR_TOKEN must belong to {OWNER}.")
+
+    branch = f"update-varigraph-{version}"
+    head = f"{OWNER}:{branch}"
+    query = urlencode({"base": "master", "head": head, "state": "all"})
+    existing = command("gh", "api", f"repos/{UPSTREAM}/pulls?{query}",
+                       "--jq", 'sort_by(.state) | reverse | .[:1][] | [.state, .html_url, .head.sha] | @tsv')
+    if existing:
+        state, url, tip = existing.split("\t")
+        if state == "open":
+            proposal = command("gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+                               f"repos/{OWNER}/bioconda-recipes/contents/{RECIPE}?ref={tip}")
+            updated_recipe(proposal + "\n", tag, digest, verify_proposal=True)
+        else:
+            print("::warning::Check the closed PR before submitting this release again.")
+        print(f"A pull request for {version} already exists: {url}")
+        return
+
+    command("gh", "auth", "setup-git", "--hostname", "github.com")
+    ref = f"refs/heads/{branch}"
+    if command("git", "ls-remote", "--heads", FORK, ref):
+        # Verify the full PR diff before resuming an interrupted submission.
+        command("git", "fetch", "--no-tags", FORK, ref)
+        tip = command("git", "rev-parse", "FETCH_HEAD")
+        changes = command("gh", "api", f"repos/{UPSTREAM}/compare/master...{tip}",
+                          "--jq", '.files[] | .status + " " + .filename')
+        previous = subprocess.check_output(["git", "show", f"FETCH_HEAD:{RECIPE}"], text=True)
+        mode = command("git", "ls-tree", tip, "--", str(RECIPE)).split()[0]
+        base_mode = command("git", "ls-tree", "HEAD", "--", str(RECIPE)).split()[0]
+        if changes != f"modified {RECIPE}" or previous != updated or mode != base_mode:
+            raise SystemExit(f"Existing fork branch {branch} has different changes. Inspect it before retrying.")
+    else:
+        RECIPE.write_text(updated)
+        command("git", "config", "user.name", "Zezhen Du")
+        command("git", "config", "user.email", "dzz0539@163.com")
+        command("git", "add", "--", str(RECIPE))
+        command("git", "commit", "-m", f"Update varigraph to {version}")
+        command("git", "push", FORK, f"HEAD:{ref}")
+
+    release = f"https://github.com/JiaoLab2021/varigraph/releases/tag/{tag}"
+    url = command("gh", "pr", "create", "--repo", UPSTREAM, "--base", "master",
+                  "--head", head, "--title", f"Update varigraph to {version}",
+                  "--body", f"Update Varigraph to [{tag}]({release}).\n\nSource SHA-256: `{digest}`.")
+    print(url)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,9 @@ jobs:
     permissions:
       contents: write
     concurrency: release-source-${{ inputs.tag || github.event.release.tag_name }}
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
+      published: ${{ steps.upload.outputs.published }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
     steps:
@@ -43,23 +46,60 @@ jobs:
           "$PACKAGER_DIR/.github/scripts/package_release.sh" "$RELEASE_TAG"
 
       - name: Upload source archive
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ github.event.release.id }}
         run: |
           set -euo pipefail
-          release_id=${RELEASE_ID:-$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)}
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft)
+          release_id=$(jq -r .databaseId <<< "$release")
           asset="varigraph-v${RELEASE_TAG#v}-src.tar.gz"
           archive="build/$asset"
-          digest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" |
-            jq -r --arg name "$asset" '.[] | select(.name == $name) | (.digest // "unknown")')
+          asset_digest() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" |
+              jq -r --arg name "$asset" '.[] | select(.name == $name) | (.digest // "unknown")'
+          }
+          digest=$(asset_digest)
           if [[ -z $digest ]]; then
             gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"
-          else
-            checksum=$(sha256sum "$archive")
-            if [[ $digest != "sha256:${checksum%% *}" ]]; then
-              echo "Existing release asset has a different or unavailable digest: $asset" >&2
-              exit 1
-            fi
-            echo "Verified existing release asset: $asset"
+            digest=$(asset_digest)
           fi
+          checksum=$(sha256sum "$archive")
+          if [[ $digest != "sha256:${checksum%% *}" ]]; then
+            echo "Release asset has a different or unavailable digest: $asset" >&2
+            exit 1
+          fi
+          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          echo "published=$(jq -r '.isDraft | not' <<< "$release")" >> "$GITHUB_OUTPUT"
+
+  update-bioconda:
+    needs: upload-source
+    if: github.repository == 'JiaoLab2021/varigraph' && needs.upload-source.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency: bioconda-varigraph-${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Get Bioconda update script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Get current Bioconda recipe
+        uses: actions/checkout@v4
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: master
+          path: bioconda
+          sparse-checkout: recipes/varigraph
+          persist-credentials: false
+
+      - name: Propose recipe update
+        working-directory: bioconda
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          SOURCE_SHA256: ${{ needs.upload-source.outputs.sha256 }}
+          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
+        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'
