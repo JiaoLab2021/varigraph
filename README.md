@@ -18,12 +18,9 @@ Please note the following requirements before building and running the software:
 
 ### Install via conda
 
-These commands install the CPU version after its first Bioconda release. Until then, the CPU package is available from the `duzezhen` channel.
-
 ```shell
-conda create -n varigraph
-conda activate varigraph
-conda install -c bioconda varigraph
+conda create -n varigraph_env -c bioconda varigraph
+conda activate varigraph_env
 ```
 
 ### Building on Linux
