@@ -19,8 +19,8 @@ Please note the following requirements before building and running the software:
 ### Install via conda
 
 ```shell
-conda create -n varigraph_env -c bioconda varigraph
-conda activate varigraph_env
+conda create -n varigraph -c bioconda varigraph
+conda activate varigraph
 ```
 
 ### Building on Linux
