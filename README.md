@@ -18,10 +18,12 @@ Please note the following requirements before building and running the software:
 
 ### Install via conda
 
+These commands install the CPU version after its first Bioconda release. Until then, the CPU package is available from the `duzezhen` channel.
+
 ```shell
 conda create -n varigraph
 conda activate varigraph
-conda install -c duzezhen varigraph
+conda install -c bioconda varigraph
 ```
 
 ### Building on Linux
@@ -111,15 +113,15 @@ varigraph genotype --load-graph graph.bin -s samples.cfg --use-depth
    * Use `--gpu` to specify GPU usage. For example, `--gpu 0` uses GPU 0.
    * Adjust GPU memory usage with `--buffer` parameter. Smaller values consume less GPU memory.
 
+## Documentation
+
+The [varigraph documentation](https://varigraph.readthedocs.io) explains each command, the input and output files and all options.
+
 ## Citation
 
 [varigraph_article]: https://www.cell.com/molecular-plant/fulltext/S1674-2052(25)00267-9
 
 *  Du, ZZ., He, JB., et al. [Varigraph: An accurate and widely applicable pangenome graph-based variant genotyper for diploid and polyploid genomes.][varigraph_article] Molecular Plant (2025)
-
-## Documentation
-
-The [varigraph documentation](https://varigraph.readthedocs.io) explains each command, the input and output files and all options.
 
 ## License
 

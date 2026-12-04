@@ -2,10 +2,12 @@
 
 ## Install with conda
 
+These commands install the CPU version after its first Bioconda release. Until then, the CPU package is available from the `duzezhen` channel.
+
 ```bash
 conda create -n varigraph
 conda activate varigraph
-conda install -c duzezhen varigraph
+conda install -c bioconda varigraph
 ```
 
 ## Build from source
