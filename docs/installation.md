@@ -3,8 +3,8 @@
 ## Install with conda
 
 ```bash
-conda create -n varigraph_env -c bioconda varigraph
-conda activate varigraph_env
+conda create -n varigraph -c bioconda varigraph
+conda activate varigraph
 ```
 
 ## Build from source
