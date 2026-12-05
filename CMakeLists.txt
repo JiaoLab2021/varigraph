@@ -117,8 +117,8 @@ else()
 endif()
 
 # Install function for CPU version
-install(TARGETS varigraph DESTINATION bin)
-install(FILES completion/varigraph.bash DESTINATION share/bash-completion/completions RENAME varigraph)
+install(TARGETS varigraph DESTINATION bin COMPONENT varigraph_runtime)
+install(FILES completion/varigraph.bash DESTINATION share/bash-completion/completions RENAME varigraph COMPONENT varigraph_runtime)
 install(DIRECTORY include/ DESTINATION include)
 file(GLOB EXECUTABLES "bin/varigraph*")
 foreach(EXECUTABLE ${EXECUTABLES})
