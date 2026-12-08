@@ -4,7 +4,7 @@ umask 022
 
 usage() {
     echo "Usage: ${0##*/} TAG_OR_VERSION [--output FILE]"
-    echo "Example: ${0##*/} v1.1-r4"
+    echo "Example: ${0##*/} v1.1.4"
 }
 
 tag=
@@ -20,11 +20,19 @@ done
 [[ -n $tag ]] || { usage >&2; exit 2; }
 
 repo=${VARIGRAPH_SOURCE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
-if [[ $tag != v* ]] && ! git -C "$repo" show-ref --verify --quiet "refs/tags/$tag"; then
-    tag=v$tag
+version=${tag#v}
+if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    usage >&2
+    exit 2
 fi
-tag_oid=$(git -C "$repo" show-ref --verify --hash "refs/tags/$tag")
-commit=$(git -C "$repo" rev-parse --verify "$tag_oid^{commit}")
+tag=v$version
+commit=$(git -C "$repo" rev-parse --verify "refs/tags/$tag^{commit}")
+program_version=$(git -C "$repo" show "$commit:include/ProgramMetadata.hpp" |
+    sed -n 's/^inline constexpr const char\* version *= "\([^"]*\)";$/\1/p')
+if [[ $program_version != "$version" ]]; then
+    echo "Program version '$program_version' does not match tag '$tag'" >&2
+    exit 1
+fi
 stamp=$(git -C "$repo" show -s --format=%ct "$commit")
 root=varigraph-v${tag#v}-src
 output=${output:-"$repo/build/$root.tar.gz"}

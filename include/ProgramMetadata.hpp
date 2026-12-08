@@ -8,7 +8,7 @@
 namespace program {
 
 inline constexpr const char* description = "Genotype diploid and polyploid samples using a pangenome graph.";
-inline constexpr const char* version = "1.1-r4";
+inline constexpr const char* version = "1.1.4";
 inline constexpr const char* build_date = "2026-11-29";
 inline constexpr const char* author = "Zezhen Du";
 inline constexpr const char* email = "dzz0539@gmail.com or dzz0539@163.com";
