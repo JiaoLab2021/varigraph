@@ -2,104 +2,71 @@ name: Release source archive
 
 on:
   release:
-    types: [published]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (e.g. v1.1-r4)'
+        description: Published release tag (e.g. v1.1.4)
         required: true
         type: string
 
 jobs:
   upload-source:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'release' || github.event.action != 'published' || github.event.release.prerelease
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-    concurrency: release-source-${{ inputs.tag || github.event.release.tag_name }}
-    outputs:
-      sha256: ${{ steps.upload.outputs.sha256 }}
-      published: ${{ steps.upload.outputs.published }}
+    concurrency: release-source-${{ github.event.release.tag_name || inputs.tag }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      VARIGRAPH_SOURCE_DIR: ${{ github.workspace }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - name: Check out release source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
           submodules: recursive
           persist-credentials: false
 
-      - name: Get packaging script for an existing release
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: .release-tools
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: Package source and submodules
-        env:
-          PACKAGER_DIR: ${{ github.event_name == 'workflow_dispatch' && '.release-tools' || '.' }}
-          VARIGRAPH_SOURCE_DIR: ${{ github.workspace }}
+      - name: Package the tagged source and submodules
+        shell: bash
         run: |
-          "$PACKAGER_DIR/.github/scripts/package_release.sh" "$RELEASE_TAG"
+          if [[ $RELEASE_TAG != v* ]]; then
+            echo "Expected a release tag beginning with v: $RELEASE_TAG" >&2
+            exit 2
+          fi
+          # A manual run can package a tag that predates this workflow.
+          git show "$GITHUB_SHA:.github/scripts/package_release.sh" > "$RUNNER_TEMP/package_release.sh"
+          bash "$RUNNER_TEMP/package_release.sh" "$RELEASE_TAG"
 
       - name: Upload source archive
-        id: upload
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft)
-          release_id=$(jq -r .databaseId <<< "$release")
-          asset="varigraph-v${RELEASE_TAG#v}-src.tar.gz"
-          archive="build/$asset"
+          version=${RELEASE_TAG#v}
+          archive="varigraph-v$version-src.tar.gz"
+          checksum=$(sha256sum "build/$archive")
+          sha256=${checksum%% *}
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"
+          release=$(gh api "$endpoint")
           asset_digest() {
-            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" |
-              jq -r --arg name "$asset" '.[] | select(.name == $name) | (.digest // "unknown")'
+              jq -r --arg name "$archive" '.assets[] | select(.name == $name) | (.digest // "unknown")' <<< "$release"
           }
+
           digest=$(asset_digest)
           if [[ -z $digest ]]; then
-            gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"
-            digest=$(asset_digest)
+              gh release upload "$RELEASE_TAG" "build/$archive" --repo "$GITHUB_REPOSITORY"
+              release=$(gh api "$endpoint")
+              digest=$(asset_digest)
           fi
-          checksum=$(sha256sum "$archive")
-          if [[ $digest != "sha256:${checksum%% *}" ]]; then
-            echo "Release asset has a different or unavailable digest: $asset" >&2
-            exit 1
+          if [[ $digest == unknown ]]; then
+              gh release download "$RELEASE_TAG" --pattern "$archive" --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+              downloaded=$(sha256sum "$RUNNER_TEMP/$archive")
+              digest="sha256:${downloaded%% *}"
           fi
-          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
-          echo "published=$(jq -r '.isDraft | not' <<< "$release")" >> "$GITHUB_OUTPUT"
-
-  update-bioconda:
-    needs: upload-source
-    if: github.repository == 'JiaoLab2021/varigraph' && needs.upload-source.outputs.published == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    concurrency: bioconda-varigraph-${{ inputs.tag || github.event.release.tag_name }}
-    steps:
-      - name: Get Bioconda update script
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - name: Get current Bioconda recipe
-        uses: actions/checkout@v4
-        with:
-          repository: bioconda/bioconda-recipes
-          ref: master
-          path: bioconda
-          sparse-checkout: recipes/varigraph
-          persist-credentials: false
-
-      - name: Propose recipe update
-        working-directory: bioconda
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
-          SOURCE_SHA256: ${{ needs.upload-source.outputs.sha256 }}
-          GH_TOKEN: ${{ secrets.BIOCONDA_PR_TOKEN }}
-        run: '"$CONDA/bin/python" ../.github/scripts/update_bioconda.py'
+          if [[ $digest != "sha256:$sha256" ]]; then
+              echo "Release asset is missing or has a different SHA256: $archive" >&2
+              exit 1
+          fi
+          echo "Verified release asset: $archive"

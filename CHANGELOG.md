@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1-r4 (BGZF thread cap and documentation) (2026-11-29)
+## v1.1.4 (BGZF thread cap and documentation) (2026-11-29)
 
 ### Added
 
